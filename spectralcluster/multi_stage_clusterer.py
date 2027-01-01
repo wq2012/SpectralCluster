@@ -40,29 +40,22 @@ def match_labels(
   current_crop = current[:-1]
   if current_crop.shape != previous.shape:
     raise ValueError("current must have one more element than previous .")
-  num_current = max(current_crop) + 1
-  num_previous = max(max(previous) + 1, num_current)
+  num_current = current_crop.max() + 1
+  num_previous = max(previous.max() + 1, num_current)
 
-  # Compute cost matrix.
+  # Count each observed pair once per embedding, rather than scanning
+  # the full history for every pair of possible labels. Negative previous
+  # labels do not correspond to any column in the cost matrix.
   cost = np.zeros((num_current, num_previous), dtype=np.int32)
-  for i in range(num_current):
-    for j in range(num_previous):
-      cost[i, j] = np.sum(np.logical_and(current_crop == i, previous == j))
+  valid = previous >= 0
+  np.add.at(cost, (current_crop[valid], previous[valid]), 1)
 
-  # Solve assignment problem.
   row_ind, col_ind = optimize.linear_sum_assignment(cost, maximize=True)
 
-  # Map labels.
-  label_map = {}
-  for i, j in zip(row_ind, col_ind):
-    label_map[i] = j
-
-  new_labels = current.copy()
-  for i in range(max(current) + 1):
-    if i in label_map:
-      new_labels[current == i] = label_map[i]
-
-  return new_labels
+  # A label first seen in the last position has no history to match.
+  label_map = np.arange(current.max() + 1, dtype=current.dtype)
+  label_map[row_ind] = col_ind
+  return label_map[current]
 
 
 class MultiStageClusterer:
