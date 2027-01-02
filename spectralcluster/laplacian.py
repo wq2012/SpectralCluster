@@ -38,21 +38,30 @@ def compute_laplacian(affinity: np.ndarray,
     TypeError: if laplacian_type is not a LaplacianType
     ValueError: if laplacian_type is not supported
   """
-  degree = np.sum(affinity, axis=1)
-  laplacian = np.diag(degree) - affinity
   if not isinstance(laplacian_type, LaplacianType):
     raise TypeError("laplacian_type must be a LaplacianType")
-  elif laplacian_type == LaplacianType.Affinity:
+  if laplacian_type == LaplacianType.Affinity:
     return affinity
-  elif laplacian_type == LaplacianType.Unnormalized:
+
+  # Build D - W in one output buffer. Use the sum dtype so that small
+  # integers are promoted just as they would be with np.diag(degree) - W.
+  degree = np.sum(affinity, axis=1)
+  laplacian = np.subtract(0, affinity, dtype=degree.dtype)
+  laplacian[np.diag_indices_from(laplacian)] += degree
+  if laplacian_type == LaplacianType.Unnormalized:
     return laplacian
-  elif laplacian_type == LaplacianType.RandomWalk:
-    # Random walk normalized version
+  if laplacian_type == LaplacianType.RandomWalk:
     degree_norm = 1.0 / (degree + eps)
-    return degree_norm[:, None] * laplacian
   elif laplacian_type == LaplacianType.GraphCut:
-    # Graph cut normalized version
     degree_norm = 1.0 / (np.sqrt(degree) + eps)
-    return degree_norm[:, None] * laplacian * degree_norm[None, :]
   else:
     raise ValueError("Unsupported laplacian_type.")
+
+  # Normalization can promote integer inputs. Reuse floating-point storage
+  # when possible and never write into the caller's affinity matrix.
+  dtype = np.result_type(laplacian, degree_norm)
+  laplacian = laplacian.astype(dtype, copy=False)
+  laplacian *= degree_norm[:, None]
+  if laplacian_type == LaplacianType.GraphCut:
+    laplacian *= degree_norm[None, :]
+  return laplacian

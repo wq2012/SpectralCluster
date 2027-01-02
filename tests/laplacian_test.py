@@ -44,6 +44,23 @@ class TestComputeLaplacian(unittest.TestCase):
                          [-0.4, -0.2, 0.6, 0], [0, -0.33, 0, 0.33]])
     np.testing.assert_allclose(expected, laplacian_norm, atol=0.01)
 
+  def test_matches_dense_formula_without_mutating_input(self):
+    for dtype in (np.float32, np.float64, np.int8, np.bool_):
+      affinity = np.array([[90, 40, 2], [1, 3, 0], [0, 0, 0]], dtype=dtype)
+      affinity.setflags(write=False)
+      degree = affinity.sum(axis=1)
+      dense = np.diag(degree) - affinity
+      walk = 1.0 / (degree + laplacian.EPS)
+      cut = 1.0 / (np.sqrt(degree) + laplacian.EPS)
+      for kind, expected in (
+          (LaplacianType.Unnormalized, dense),
+          (LaplacianType.RandomWalk, walk[:, None] * dense),
+          (LaplacianType.GraphCut, cut[:, None] * dense * cut[None, :])):
+        with self.subTest(dtype=dtype, kind=kind):
+          result = laplacian.compute_laplacian(affinity, kind)
+          self.assertEqual(result.dtype, expected.dtype)
+          np.testing.assert_array_equal(result, expected)
+
   def test_invalid_laplacian_type(self):
     affinity = np.eye(3)
     with self.assertRaises(TypeError):
