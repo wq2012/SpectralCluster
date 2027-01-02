@@ -1,4 +1,4 @@
-# Benchmarks & Performance Report (`v1.0.0`)
+# Benchmarks & Performance Report (`v1.1.0`)
 
 All benchmarks below were measured on a single CPU thread (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`) using real speaker embeddings extracted by [FlaxSpeaker](https://github.com/wq2012/FlaxSpeaker) (`flaxspeaker` ONNX) on **AMI Meeting Corpus** (16 full test meetings, ~9.1 h, close-talk IHM & far-field SDM Array1-01) and **VoxConverse Dev** (60 sessions, 1–17 speakers), plus 8 standard non-audio clustering datasets.
 
@@ -15,10 +15,12 @@ All benchmarks below were measured on a single CPU thread (`OPENBLAS_NUM_THREADS
 | | `sklearn AHC` (cosine, `thr=0.60`, Auto-$K$) | 8.88 | 17.25 | 0.0% | 297.9 | 4.72 |
 | | `SC ICASSP 2018` (fixed `p=0.95`) | 13.58 | 1.12 | 31.2% | 504.0 | 8.37 |
 | | `sklearn HDBSCAN` (cosine, Auto-$K$) | 17.10 | 1.19 | 18.8% | 81.4 | 1.27 |
-| **AMI SDM** *(16 full meetings, far-field)* | **`SC SelfTuning-cos` [Oracle-$K$]** | **4.70** | **0.00** | **100.0%** | **81.9** | **1.27** |
+| **AMI SDM** *(16 full meetings, far-field)* | **`SC v1.1 preset("diarization_farfield")` [Oracle-$K$]** | **3.30** | 0.19 | 87.5% | 260.1 | 4.67 |
+| | **`SC v1.1 preset("diarization_farfield")` [Auto-$K$]** | **4.62** | **0.56** | 50.0% | 345.2 | 5.64 |
+| | `SC v1.0 SelfTuning-cos` (no VBx) [Oracle-$K$] | 4.70 | 0.00 | 100.0% | 81.9 | 1.27 |
 | | `sklearn Spectral` (`nn=15`, QR, Oracle-$K$) | 5.52 | 0.00 | 100.0% | 241.3 | 4.28 |
-| | `SC preset("diarization")` [Oracle-$K$] | 6.68 | 0.00 | 100.0% | 61.3 | 0.94 |
-| | **`SC SelfTuning-cos` [Auto-$K$]** | **8.20** | **0.69** | **56.2%** | **86.8** | **1.34** |
+| | `SC preset("diarization")` [Oracle-$K$] | 6.68 | 0.00 | 100.0% | **61.3** | **0.94** |
+| | `SC v1.0 SelfTuning-cos` (no VBx) [Auto-$K$] | 8.20 | 0.69 | 56.2% | 86.8 | 1.34 |
 | | `SC preset("diarization")` [Auto-$K$] | 12.16 | 1.06 | 31.2% | 69.4 | 1.10 |
 | | `SC Turn-to-Diarize 2022` (AutoTune) | 15.78 | 0.88 | 37.5% | 2717.2 | 41.97 |
 | | `sklearn AHC` (cosine, `thr=0.60`, Auto-$K$) | 23.49 | 66.50 | 0.0% | 306.1 | 4.81 |
@@ -34,7 +36,7 @@ All benchmarks below were measured on a single CPU thread (`OPENBLAS_NUM_THREADS
 
 **Key takeaways:**
 - On **AMI IHM**, Auto-$K$ `preset("diarization")` (`2.11% DER`, `1.09s`) beats **Oracle-$K$ `sklearn Spectral`** (`3.16% DER`, `3.16s`) while running **2.9× faster** and **39× faster** than legacy `Turn-to-Diarize` (`6.24% DER`, `42.75s`).
-- On reverberant far-field **AMI SDM**, local cosine scaling (`SelfTuning(metric="cosine")`) wins both Auto-$K$ (`8.20% DER` vs. `15.78%`–`32.72%` for all other Auto-$K$ methods) and Oracle-$K$ (`4.70% DER` vs. `5.52%` `sklearn Spectral`, **3.4× faster**).
+- On reverberant far-field **AMI SDM**, `v1.1.0` `preset("diarization_farfield")` (local cosine `SelfTuning` + pure-NumPy **VBx HMM**) slashes Auto-$K$ DER by **43.7% relative** (`8.20% -> 4.62%`), outperforming even **Oracle-$K$ `v1.0` (`4.70%`) and Oracle-$K$ `sklearn Spectral` (`5.52%`)** without knowing $K$, and reaches **`3.30% DER`** under Oracle-$K$ (**40% relative reduction** vs. `sklearn`).
 - On **VoxConverse (1–17 speakers)**, Auto-$K$ `preset("diarization")` achieves **`1.15% DER`** (`73.3%` exact $K$) vs. `4.03%` HDBSCAN and `9.09%` Oracle-$K$ `sklearn Spectral`.
 
 ---
@@ -75,14 +77,19 @@ All benchmarks below were measured on a single CPU thread (`OPENBLAS_NUM_THREADS
 
 ## 3. Streaming Multi-Stage Clustering vs. Unbounded Offline
 
-| Corpus | Mode (`U1=200, U2=400`, Hungarian Deflicker) | DER (%) ↓ | $K$-MAE ↓ | Exact $K$ ↑ | Step Med (ms) | Step P95 (ms) | Flicker (%) ↓ |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **AMI IHM** *(16 full meetings)* | Unbounded Offline (`preset("diarization")`) | 2.11 | 0.12 | 93.8% | — | — | — |
-| | Streaming: Legacy `CompleteLinkage` | 13.49 | 1.06 | 31.2% | 15.03 | 19.93 | 1.54% |
-| | **Streaming: `v1.0 WeightedWard` (`from_preset`)** | **2.63** | **0.25** | **81.2%** | 20.54 | 50.45 | **1.03%** |
-| **VoxConverse** *(60 sessions)* | Unbounded Offline (`preset("diarization")`) | 1.15 | 0.33 | 73.3% | — | — | — |
-| | Streaming: Legacy `CompleteLinkage` | 1.80 | 0.75 | 63.3% | 6.37 | 19.29 | 0.12% |
-| | **Streaming: `v1.0 WeightedWard` (`from_preset`)** | **1.40** | **0.62** | **66.7%** | 6.77 | 20.10 | 0.14% |
+| Corpus | Mode (`U1=200, U2=400`, Hungarian Deflicker) | DER (%) ↓ | $K$-MAE ↓ | Exact $K$ ↑ | Step Med (ms) | Step Mean (ms) | Step P95 (ms) | Flicker (%) ↓ |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **AMI IHM** *(16 full meetings)* | Unbounded Offline (`preset("diarization")`) | 2.11 | 0.12 | 93.8% | — | — | — | — |
+| | Streaming: Legacy `CompleteLinkage` | 13.49 | 1.06 | 31.2% | 15.03 | — | 19.93 | 1.54% |
+| | Streaming: `v1.0 WeightedWard` (`stride=1`) | 2.63 | 0.25 | 81.2% | 20.54 | — | 50.45 | 1.03% |
+| | **Streaming: `v1.1 VecWard` (`stride=1`)** | **2.63** | **0.25** | **81.2%** | **14.65** | **14.60** | **21.45** | **0.78%** |
+| | **Streaming: `v1.1 VecWard` (`recluster_every=5`)** | **2.63** | **0.25** | **81.2%** | **0.03** | **2.98** | **18.10** | **0.12%** |
+| | **Streaming: `v1.1 VecWard` (`recluster_every=10`)** | **2.63** | **0.25** | **81.2%** | **0.02** | **1.52** | **14.95** | **0.10%** |
+| **VoxConverse** *(60 sessions)* | Unbounded Offline (`preset("diarization")`) | 1.15 | 0.33 | 73.3% | — | — | — | — |
+| | Streaming: Legacy `CompleteLinkage` | 1.80 | 0.75 | 63.3% | 6.37 | — | 19.29 | 0.12% |
+| | **Streaming: `v1.1 VecWard` (`stride=1`)** | **1.40** | **0.62** | **66.7%** | 11.27 | 10.67 | 20.11 | 0.12% |
+| | **Streaming: `v1.1 VecWard` (`recluster_every=5`)** | **1.40** | **0.62** | **66.7%** | **0.03** | **2.30** | **16.07** | **0.09%** |
+| | **Streaming: `v1.1 VecWard` (`recluster_every=10`)** | **1.40** | **0.62** | **66.7%** | **0.02** | **1.20** | **11.87** | **0.09%** |
 
 See [STREAMING.md](STREAMING.md) for the root-cause analysis of long-stream mega-centroid collapse and how `WeightedWard` fixes it.
 
@@ -116,3 +123,44 @@ Evaluated across `Digits` ($N=1797, K=10$), `Wine` ($N=178, K=3$), `BreastCancer
 | 3,500 | **132.2** | 386.4 | 1,864.2 | — | — | — |
 
 At $N=2{,}000$, `v1.0 icassp2018` is **11.3× faster** than `v0.2.24` with identical mathematical output (residual $< 10^{-12}$), and sparse `v1.0 diarization` (`56.0 ms` at $N=2{,}000$; `132.2 ms` at $N=3{,}500$) is **2.0×–2.9× faster** than Oracle-$K$ `sklearn Spectral` while also estimating $K$ automatically.
+
+---
+
+## 6. Enrolled Anchor-Speaker Clustering & Zero-Training Overlap `predict_proba` (`v1.1.0`)
+
+Leakage-free evaluation across all 16 full **AMI IHM** and **AMI SDM** meetings: 2 speakers enrolled using 10 clean held-out windows (excluded from test audio), 2 unknown/unenrolled speakers, and 1 genuinely absent enrolled speaker drawn from a disjoint AMI meeting series (`threshold=0.50`):
+
+| Corpus | Method | Enrolled Frame Acc (%) ↑ | Absent Speaker FA (%) ↓ | Overall DER (%) ↓ | Med (ms) |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **AMI IHM** *(16 mtgs)* | Baseline: Per-Frame Cosine Threshold (`0.50`) | 93.58 | **0.06** | 17.51 | 1.7 |
+| | **`SC v1.1 diarization.predict_with_enrollment`** | **98.66** | 1.36 | **3.05** | 76.8 |
+| | `SC v1.1 diarization_farfield.predict_with_enrollment` | 97.95 | 1.28 | 4.47 | 261.7 |
+| **AMI SDM** *(16 mtgs)* | Baseline: Per-Frame Cosine Threshold (`0.50`) | 64.52 | 0.35 | 35.34 | 1.7 |
+| | `SC v1.1 diarization.predict_with_enrollment` | 86.51 | **0.00** | 13.81 | 78.5 |
+| | **`SC v1.1 diarization_farfield.predict_with_enrollment`** | **94.05** | 1.28 | **6.28** | 365.6 |
+
+### Zero-Training Overlap Detection via `predict_proba` (24.94% Overlap Windows)
+
+| Corpus | Preset | Micro ROC-AUC ($p_{(2)}$) ↑ | Macro ROC-AUC ($p_{(2)}$) ↑ | Entropy ROC-AUC ↑ |
+| :--- | :--- | :---: | :---: | :---: |
+| **AMI IHM** *(16 mtgs)* | `diarization` (cosine softmax) | 0.7105 | 0.7209 | 0.7210 |
+| | **`diarization_farfield` (exact VBx posteriors)** | **0.7997** | **0.7790** | **0.8026** |
+| **AMI SDM** *(16 mtgs)* | `diarization` (cosine softmax) | 0.6619 | 0.6807 | 0.6604 |
+| | **`diarization_farfield` (exact VBx posteriors)** | **0.7844** | **0.7656** | **0.7897** |
+
+---
+
+## 7. Large-Scale $O(Nm)$ Sparse Landmark Spectral Clustering (`v1.1.0`)
+
+Single CPU thread scaling on $d=128$, $K=8$ hyperspherical embeddings (`diarization_large`, `m=250, r=12`) plus real-audio multi-hour evaluation:
+
+| $N$ | `SC v1.1 Sparse LSC` (Auto-$K$) | `SC Exact Sparse vMF` (Auto-$K$) | `sklearn Spectral` (Oracle-$K$) | LSC Speedup |
+| ---: | :---: | :---: | :---: | :--- |
+| 2,000 | **30.6 ms** ($K=8$, ARI `0.9929`) | 57.8 ms | 115.8 ms | **3.8×** vs. `sklearn` |
+| 5,000 | **60.9 ms** ($K=8$, ARI `0.9959`) | 273.1 ms | 974.7 ms | **16.0×** vs. `sklearn` · **4.5×** vs. exact |
+| 10,000 | **89.5 ms** ($K=8$, ARI `0.9991`) | 880.8 ms | — | **9.8×** vs. exact sparse |
+| 25,000 | **172.0 ms** ($K=8$, ARI `0.9983`) | — | — | $O(Nm)$ memory & time |
+| **50,000** | **316.2 ms** ($K=8$, ARI `0.9987`) | — | — | Sub-second at $N=50{,}000$ on 1 CPU thread |
+
+- **Real-Audio AMI IHM (16 individual meetings, forced LSC `m=200`)**: **`2.85% DER`** in `0.74 s` (`med 46.8 ms`) — beating Oracle-$K$ `sklearn Spectral` (`3.16%`, `3.16 s`) in **4.3× less time**.
+- **Real 9.1-Hour Concatenated AMI IHM (`N = 32,863` embeddings, 16 speakers, `m=400, r=15`)**: clusters the entire 9.1-hour audio archive in **`341.4 ms`** (`ARI = 0.9024`, `NMI = 0.9440`).
