@@ -950,6 +950,73 @@ class TestSpectralClusterer(unittest.TestCase):
     self.assertAlmostEqual(0.75, p_min_large)
     self.assertAlmostEqual(0.99, p_max_large)
 
+  def test_row_wise_normalize_symmetric_parity_and_direct_graphcut(self):
+    # Verify that the fast symmetric similarity transform for RowWiseNormalize
+    # (ICASSP 2018) matches explicit dense np.linalg.eig to machine precision.
+    rng = np.random.default_rng(17)
+    centers = np.eye(4, 12)
+    x = np.vstack([c + 0.1 * rng.normal(size=(40, 12)) for c in centers])
+    aff = utils.compute_affinity_matrix(x)
+    from spectralcluster import configs
+    pre = aff
+    for name in configs.ICASSP2018_REFINEMENT_SEQUENCE[:-1]:
+      op = configs.icassp2018_refinement_options.get_refinement_operator(name)
+      pre = op.refine(pre)
+    explicit_norm = refinement.RowWiseNormalize().refine(pre)
+    w_ref, v_ref = np.linalg.eig(explicit_norm)
+    idx_ref = np.argsort(-w_ref.real)
+    w_ref = w_ref.real[idx_ref]
+    v_ref = v_ref.real[:, idx_ref]
+
+    cl = spectral_clusterer.SpectralClusterer.from_preset("icassp2018")
+    vecs, k_est, _ = cl._compute_eigenvectors_ncluster(aff)
+    self.assertEqual(4, k_est)
+    # Check eigenvector subspace residual: explicit_norm @ col == lam * col
+    for j in range(4):
+      col = vecs[:, j]
+      proj = explicit_norm @ col
+      lam = float(np.dot(col, proj) / np.dot(col, col))
+      self.assertAlmostEqual(float(w_ref[j]), lam, places=7)
+      self.assertLess(float(np.linalg.norm(proj - lam * col)), 1e-6)
+
+    # Verify direct GraphCut & RandomWalk similarity path matches explicit
+    # compute_laplacian + eigh.
+    from spectralcluster import affinity as aff_mod
+    from spectralcluster import laplacian as lap_mod
+    w_sp = aff_mod.compute_vmf_affinity(x, sparse_output=True)
+    for ltype in (LaplacianType.GraphCut, LaplacianType.RandomWalk):
+      cl_fast = spectral_clusterer.SpectralClusterer(
+          min_clusters=1,
+          max_clusters=8,
+          laplacian_type=ltype,
+          eigengap_type=EigenGapType.RegularizedRatio,
+          row_wise_renorm=True)
+      vecs_fast, k_fast, _ = cl_fast._compute_eigenvectors_ncluster(w_sp)
+      self.assertEqual(4, k_fast)
+      lap_dense = lap_mod.compute_laplacian(
+          w_sp.toarray(), laplacian_type=ltype)
+      w_dense, _ = utils.compute_sorted_eigenvectors(lap_dense, descend=False)
+      for j in range(4):
+        col = vecs_fast[:, j]
+        res = lap_dense @ col - w_dense[j] * col
+        self.assertLess(float(np.linalg.norm(res)), 1e-5)
+
+  def test_diarization_preset_single_and_multi_speaker(self):
+    rng = np.random.default_rng(23)
+    # Single tight speaker cluster (min_clusters=1).
+    x_single = np.array([1.0, 0.0, 0.0, 0.0]) + 0.03 * rng.normal(size=(60, 4))
+    cl = spectral_clusterer.SpectralClusterer.from_preset("diarization")
+    y_single = cl.predict(x_single)
+    self.assertEqual(1, cl.n_clusters_)
+    np.testing.assert_equal(np.zeros(60, dtype=int), y_single)
+
+    # Five distinct speakers.
+    centers = np.eye(5, 16)
+    x_multi = np.vstack([c + 0.08 * rng.normal(size=(30, 16)) for c in centers])
+    y_multi = utils.enforce_ordered_labels(cl.predict(x_multi))
+    self.assertEqual(5, cl.n_clusters_)
+    np.testing.assert_equal(np.repeat(np.arange(5), 30), y_multi)
+
 
 if __name__ == "__main__":
   unittest.main()

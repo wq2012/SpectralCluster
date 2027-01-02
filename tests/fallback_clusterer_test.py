@@ -95,6 +95,35 @@ class TestCheckSingleCluster(unittest.TestCase):
       fallback_clusterer.check_single_cluster(
           fallback_options, None, affinity)
 
+  def test_subsampled_and_sparse_single_cluster_check(self):
+    from scipy import sparse
+    from spectralcluster import affinity as aff_mod
+    rng = np.random.default_rng(5)
+    x1 = np.array([1.0, 0.0, 0.0, 0.0]) + 0.02 * rng.normal(size=(300, 4))
+    x2 = np.vstack([
+        np.array([1.0, 0.0, 0.0, 0.0]) + 0.02 * rng.normal(size=(150, 4)),
+        np.array([0.0, 1.0, 0.0, 0.0]) + 0.02 * rng.normal(size=(150, 4)),
+    ])
+    w1 = aff_mod.compute_vmf_affinity(x1, sparse_output=True)
+    w2 = aff_mod.compute_vmf_affinity(x2, sparse_output=True)
+    self.assertTrue(sparse.issparse(w1))
+
+    opts_fb = FallbackOptions(
+        single_cluster_condition=SingleClusterCondition.FallbackClusterer,
+        fallback_clusterer_type=FallbackClustererType.Agglomerative,
+        agglomerative_threshold=0.5,
+        single_cluster_max_samples=100)
+    self.assertTrue(
+        fallback_clusterer.check_single_cluster(opts_fb, x1, w1))
+    self.assertFalse(
+        fallback_clusterer.check_single_cluster(opts_fb, x2, w2))
+
+    opts_bic = FallbackOptions(
+        single_cluster_condition=SingleClusterCondition.AffinityGmmBic,
+        single_cluster_max_samples=80)
+    self.assertFalse(
+        fallback_clusterer.check_single_cluster(opts_bic, x2, w2))
+
 
 if __name__ == "__main__":
   unittest.main()

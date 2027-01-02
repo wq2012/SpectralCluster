@@ -48,7 +48,8 @@ class SpectralClusterer:
       post_eigen_cluster_function: typing.Callable = (
           custom_distance_kmeans.run_kmeans),
       random_state: int = 0,
-      alignment_cost_tol: float = 0.05):
+      alignment_cost_tol: float = 0.05,
+      eigengap_reg: float = 0.02):
     """Constructor of the clusterer.
 
     Args:
@@ -91,6 +92,8 @@ class SpectralClusterer:
       alignment_cost_tol: relative tolerance above minimum alignment cost when
         ``eigengap_type == EigenGapType.AlignmentCost`` (Zelnik-Manor & Perona,
         2004)
+      eigengap_reg: additive regularization floor when
+        ``eigengap_type == EigenGapType.RegularizedRatio``
     """
     if min_clusters is not None and min_clusters < 1:
       raise ValueError("min_clusters must be >= 1")
@@ -123,6 +126,7 @@ class SpectralClusterer:
     self.post_eigen_cluster_function = post_eigen_cluster_function
     self.random_state = random_state
     self.alignment_cost_tol = alignment_cost_tol
+    self.eigengap_reg = eigengap_reg
 
   @classmethod
   def from_preset(cls, preset: str = "diarization", **overrides):
@@ -210,15 +214,33 @@ class SpectralClusterer:
       max_delta_norm: normalized maximum eigen gap (or inverse alignment cost)
     """
     # Perform refinement operations on the affinity matrix.
-    seq = (
+    seq = list(
         refinement_sequence_override
         if refinement_sequence_override is not None
-        else self.refinement_options.refinement_sequence)
-    if seq:
+        else (self.refinement_options.refinement_sequence or []))
+    has_post_constraint = bool(
+        self.constraint_options and
+        not self.constraint_options.apply_before_refinement and
+        constraint_matrix is not None)
+    use_affinity_eig = (
+        not self.laplacian_type or
+        self.laplacian_type == LaplacianType.Affinity)
+    # When the final step before eigen-decomposition is RowWiseNormalize on a
+    # real symmetric matrix Y with positive row maxima r, R^{-1} Y is similar
+    # to the symmetric matrix R^{-1/2} Y R^{-1/2}. Keep the pre-normalized
+    # matrix so we can use symmetric eigh/eigsh instead of dense np.linalg.eig.
+    defer_row_norm = (
+        bool(seq) and
+        seq[-1] == RefinementName.RowWiseNormalize and
+        use_affinity_eig and
+        not has_post_constraint)
+    run_seq = seq[:-1] if defer_row_norm else seq
+
+    if run_seq:
       if sparse.issparse(affinity):
         affinity = affinity.toarray()
       used_sorted = False
-      for refinement_name in seq:
+      for refinement_name in run_seq:
         if (p_percentile_override is not None and
             refinement_name == RefinementName.RowWiseThreshold):
           thresh_op = refinement.RowWiseThreshold(
@@ -240,9 +262,7 @@ class SpectralClusterer:
               refinement_name)
           affinity = refinement_operator.refine(affinity)
 
-    if (self.constraint_options and
-        not self.constraint_options.apply_before_refinement and
-        constraint_matrix is not None):
+    if has_post_constraint:
       if sparse.issparse(affinity):
         affinity = affinity.toarray()
       # Perform the constraint operation after refinement
@@ -257,10 +277,30 @@ class SpectralClusterer:
           self.max_clusters + 1,
           (self.min_clusters or 1))
 
-    if not self.laplacian_type or self.laplacian_type == LaplacianType.Affinity:
-      # Perform eigen decomposition.
-      (eigenvalues, eigenvectors) = utils.compute_sorted_eigenvectors(
-          affinity, descend=True, max_eigenvectors=max_eigenvectors)
+    if use_affinity_eig:
+      used_sym_rownorm = False
+      if defer_row_norm:
+        if sparse.issparse(affinity):
+          affinity = affinity.toarray()
+        if (np.isrealobj(affinity) and
+            np.all(np.isfinite(affinity)) and
+            np.allclose(affinity, affinity.T)):
+          row_max = np.max(affinity, axis=1)
+          if np.all(row_max > 1e-6):
+            inv_sqrt_r = 1.0 / np.sqrt(row_max)
+            sym_mat = inv_sqrt_r[:, None] * affinity * inv_sqrt_r[None, :]
+            (eigenvalues, eigenvectors) = utils.compute_sorted_eigenvectors(
+                sym_mat, descend=True, max_eigenvectors=max_eigenvectors)
+            eigenvectors = inv_sqrt_r[:, None] * eigenvectors
+            col_norms = np.linalg.norm(eigenvectors, axis=0, keepdims=True)
+            eigenvectors = eigenvectors / np.maximum(col_norms, utils.EPS)
+            used_sym_rownorm = True
+        if not used_sym_rownorm:
+          affinity = refinement.RowWiseNormalize().refine(affinity)
+      if not used_sym_rownorm:
+        # Perform eigen decomposition.
+        (eigenvalues, eigenvectors) = utils.compute_sorted_eigenvectors(
+            affinity, descend=True, max_eigenvectors=max_eigenvectors)
       if self.eigengap_type == EigenGapType.AlignmentCost:
         n_clusters, max_delta_norm = discretize.select_n_clusters_by_alignment(
             eigenvectors,
@@ -274,49 +314,67 @@ class SpectralClusterer:
             max_clusters=self.max_clusters,
             stop_eigenvalue=self.stop_eigenvalue,
             eigengap_type=self.eigengap_type,
-            descend=True)
+            descend=True,
+            eigengap_reg=self.eigengap_reg,
+            min_clusters=(self.min_clusters or 2))
     else:
-      # Fast symmetric reduction for RandomWalk Laplacian when affinity is
-      # real symmetric with strictly positive degrees: L_rw u = lambda u <=>
-      # L_sym (D^{1/2} u) = lambda (D^{1/2} u).
+      # Direct normalized similarity fast path for GraphCut and symmetric
+      # RandomWalk: L_sym = I - S where S = D^{-1/2} W D^{-1/2}, so the
+      # smallest eigenvalues of L_sym equal (1 - mu) for the largest
+      # eigenvalues mu of S, avoiding shifted Lanczos iterations.
+      use_direct_sym = False
       use_sym_rw = False
       inv_sqrt_deg = None
-      if self.laplacian_type == LaplacianType.RandomWalk:
+      sim_norm = None
+      if self.laplacian_type in (
+          LaplacianType.GraphCut, LaplacianType.RandomWalk):
         if is_sp:
-          deg = np.asarray(affinity.sum(axis=1)).ravel()
-          if np.all(deg > 1e-6):
-            use_sym_rw = True
-            inv_sqrt_deg = 1.0 / np.sqrt(deg)
-            laplacian_norm = laplacian.compute_laplacian(
-                affinity, laplacian_type=LaplacianType.GraphCut)
-          else:
-            laplacian_norm = laplacian.compute_laplacian(
-                affinity, laplacian_type=self.laplacian_type)
+          aff_csr = affinity.tocsr()
+          diff_sp = aff_csr - aff_csr.T
+          sp_sym = (
+              diff_sp.nnz == 0 or
+              float(np.max(np.abs(diff_sp.data))) <= 1e-8)
+          if sp_sym:
+            deg = np.asarray(aff_csr.sum(axis=1)).ravel()
+            if np.all(deg > 1e-4):
+              use_direct_sym = True
+              use_sym_rw = (self.laplacian_type == LaplacianType.RandomWalk)
+              inv_sqrt_deg = 1.0 / np.sqrt(deg)
+              d_is = sparse.diags(inv_sqrt_deg, format="csr")
+              sim_norm = (d_is @ aff_csr @ d_is).tocsr()
         elif (np.isrealobj(affinity) and
               np.all(np.isfinite(affinity)) and
               np.allclose(affinity, affinity.T)):
           deg = np.sum(affinity, axis=1)
-          if np.all(deg > 1e-6):
-            use_sym_rw = True
+          if np.all(deg > 1e-4):
+            use_direct_sym = True
+            use_sym_rw = (self.laplacian_type == LaplacianType.RandomWalk)
             inv_sqrt_deg = 1.0 / np.sqrt(deg)
-            laplacian_norm = laplacian.compute_laplacian(
-                affinity, laplacian_type=LaplacianType.GraphCut)
-          else:
-            laplacian_norm = laplacian.compute_laplacian(
-                affinity, laplacian_type=self.laplacian_type)
-        else:
-          laplacian_norm = laplacian.compute_laplacian(
-              affinity, laplacian_type=self.laplacian_type)
+            sim_norm = inv_sqrt_deg[:, None] * affinity * inv_sqrt_deg[None, :]
+
+      if use_direct_sym and sim_norm is not None:
+        (mu, eigenvectors) = utils.compute_sorted_eigenvectors(
+            sim_norm, descend=True, max_eigenvectors=max_eigenvectors)
+        eigenvalues = np.maximum(1.0 - mu, 0.0)
+        if use_sym_rw and inv_sqrt_deg is not None:
+          eigenvectors = inv_sqrt_deg[:, None] * eigenvectors
+          col_norms = np.linalg.norm(eigenvectors, axis=0, keepdims=True)
+          eigenvectors = eigenvectors / np.maximum(col_norms, utils.EPS)
+        max_ev = None
+        if (self.eigengap_type == EigenGapType.NormalizedDiff and
+            eigenvalues.shape[0] < sim_norm.shape[0]):
+          max_ev = max(1.0 - utils.compute_min_eigenvalue(sim_norm), utils.EPS)
       else:
         laplacian_norm = laplacian.compute_laplacian(
             affinity, laplacian_type=self.laplacian_type)
-      # Perform eigen decomposition. Eigen values are sorted in ascending order.
-      (eigenvalues, eigenvectors) = utils.compute_sorted_eigenvectors(
-          laplacian_norm, descend=False, max_eigenvectors=max_eigenvectors)
-      if use_sym_rw and inv_sqrt_deg is not None:
-        eigenvectors = inv_sqrt_deg[:, None] * eigenvectors
-        col_norms = np.linalg.norm(eigenvectors, axis=0, keepdims=True)
-        eigenvectors = eigenvectors / np.maximum(col_norms, utils.EPS)
+        # Perform eigen decomposition. Eigen values are sorted ascending.
+        (eigenvalues, eigenvectors) = utils.compute_sorted_eigenvectors(
+            laplacian_norm, descend=False, max_eigenvectors=max_eigenvectors)
+        max_ev = None
+        if (self.eigengap_type == EigenGapType.NormalizedDiff and
+            eigenvalues.shape[0] < laplacian_norm.shape[0]):
+          max_ev = utils.compute_max_eigenvalue(laplacian_norm)
+
       if self.eigengap_type == EigenGapType.AlignmentCost:
         n_clusters, max_delta_norm = discretize.select_n_clusters_by_alignment(
             eigenvectors,
@@ -324,17 +382,15 @@ class SpectralClusterer:
             max_clusters=self.max_clusters,
             tol=self.alignment_cost_tol)
       else:
-        max_ev = None
-        if (self.eigengap_type == EigenGapType.NormalizedDiff and
-            eigenvalues.shape[0] < laplacian_norm.shape[0]):
-          max_ev = utils.compute_max_eigenvalue(laplacian_norm)
         # Get number of clusters. Eigen values are sorted in an ascending order
         n_clusters, max_delta_norm = utils.compute_number_of_clusters(
             eigenvalues,
             max_clusters=self.max_clusters,
             eigengap_type=self.eigengap_type,
             descend=False,
-            max_eigenvalue=max_ev)
+            max_eigenvalue=max_ev,
+            eigengap_reg=self.eigengap_reg,
+            min_clusters=(self.min_clusters or 2))
     return eigenvectors, n_clusters, max_delta_norm
 
   def _reduce_size_and_predict(
@@ -452,9 +508,8 @@ class SpectralClusterer:
               1)):
         can_check_single = False
       if can_check_single:
-        aff_for_check = affinity.toarray() if is_sp else affinity
         if fallback_clusterer.check_single_cluster(
-                self.fallback_options, embeddings, aff_for_check):
+                self.fallback_options, embeddings, affinity):
           self.labels_ = np.zeros(num_embeddings, dtype=int)
           self.n_clusters_ = 1
           return self.labels_
@@ -535,6 +590,12 @@ class SpectralClusterer:
     if self.max_clusters is not None:
       n_clusters = min(n_clusters, self.max_clusters)
     n_clusters = max(1, min(n_clusters, num_embeddings))
+
+    if n_clusters == 1:
+      labels = np.zeros(num_embeddings, dtype=int)
+      self.labels_ = labels
+      self.n_clusters_ = 1
+      return labels
 
     # Get spectral embeddings.
     spectral_embeddings = eigenvectors[:, :n_clusters]

@@ -127,8 +127,17 @@ nme2019_clusterer = SpectralClusterer(
     row_wise_renorm=False,
     custom_dist="euclidean")
 
-# Modern default speaker diarization configuration (adaptive AutoTune,
-# GraphCut normalized Laplacian, single-speaker support).
+# Modern default speaker diarization configuration:
+# Sparse von Mises-Fisher (exponential cosine) k-NN affinity + GraphCut
+# normalized Laplacian + regularized eigengap ratio + pivoted-QR discretization
+# + O(1) subsampled single-speaker detection.
+diarization_affinity_function = functools.partial(
+    affinity.compute_vmf_affinity,
+    temperature=0.09,
+    n_neighbors=20,
+    adaptive_neighbors=True,
+    sparse_output=True)
+
 diarization_refinement_options = RefinementOptions(
     thresholding_soft_multiplier=0.01,
     thresholding_type=ThresholdType.Percentile,
@@ -147,19 +156,21 @@ diarization_auto_tune = AutoTune(
 
 diarization_fallback_options = FallbackOptions(
     spectral_min_embeddings=8,
-    single_cluster_condition=SingleClusterCondition.AffinityGmmBic,
+    single_cluster_condition=SingleClusterCondition.FallbackClusterer,
     fallback_clusterer_type=FallbackClustererType.Agglomerative,
-    agglomerative_threshold=0.5)
+    agglomerative_threshold=0.50,
+    single_cluster_max_samples=200)
 
 diarization_clusterer = SpectralClusterer(
     min_clusters=1,
-    max_clusters=12,
-    refinement_options=diarization_refinement_options,
-    autotune=diarization_auto_tune,
+    max_clusters=15,
     fallback_options=diarization_fallback_options,
     laplacian_type=LaplacianType.GraphCut,
-    eigengap_type=EigenGapType.NormalizedDiff,
+    eigengap_type=EigenGapType.RegularizedRatio,
+    eigengap_reg=0.02,
     row_wise_renorm=True,
+    affinity_function=diarization_affinity_function,
+    post_eigen_cluster_function=discretize.run_cluster_qr,
     custom_dist="cosine")
 
 # General-purpose Auto-K embedding / manifold clustering configuration:
@@ -190,18 +201,19 @@ def make_clusterer(preset: str = "diarization", **overrides) -> (
   if key == "diarization":
     kwargs = dict(
         min_clusters=1,
-        max_clusters=12,
-        refinement_options=copy.copy(diarization_refinement_options),
-        autotune=copy.copy(diarization_auto_tune),
+        max_clusters=15,
         fallback_options=copy.copy(diarization_fallback_options),
         laplacian_type=LaplacianType.GraphCut,
-        eigengap_type=EigenGapType.NormalizedDiff,
+        eigengap_type=EigenGapType.RegularizedRatio,
+        eigengap_reg=0.02,
         row_wise_renorm=True,
+        affinity_function=diarization_affinity_function,
+        post_eigen_cluster_function=discretize.run_cluster_qr,
         custom_dist="cosine")
   elif key == "diarization_constrained":
     kwargs = dict(
         min_clusters=1,
-        max_clusters=12,
+        max_clusters=15,
         refinement_options=copy.copy(diarization_refinement_options),
         constraint_options=ConstraintOptions(
             constraint_name=ConstraintName.NormalizedConstraintPropagation,
