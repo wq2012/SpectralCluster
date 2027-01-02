@@ -99,7 +99,10 @@ class ConstraintOptions:
 class ConstraintOperation(metaclass=abc.ABCMeta):
   """Constraint operation class."""
 
-  def check_input(self, affinity: np.ndarray, constraint_matrix: np.ndarray):
+  def check_input(
+      self,
+      affinity: typing.Union[np.ndarray, sparse.spmatrix],
+      constraint_matrix: np.ndarray):
     """Check the input to the adjust_affinity method.
 
     Args:
@@ -123,9 +126,10 @@ class ConstraintOperation(metaclass=abc.ABCMeta):
           "affinity and constraint matrix must have the same shape")
 
   @abc.abstractmethod
-  def adjust_affinity(self,
-                      affinity: np.ndarray,
-                      constraint_matrix: np.ndarray):
+  def adjust_affinity(
+      self,
+      affinity: typing.Union[np.ndarray, sparse.spmatrix],
+      constraint_matrix: np.ndarray):
     """An abstract method to perform the constraint operation.
 
     Args:
@@ -440,14 +444,15 @@ def _backtrack_cl_color(
     n_clusters: int,
     max_backtracks: int = 256) -> typing.Optional[typing.Dict[int, int]]:
   """Bounded MRV/DSATUR backtracking solver for hard CL assignment."""
+  del n_clusters
   node_set = set(nodes)
   local_adj = {v: [nb for nb in cl_adj[v] if nb in node_set] for v in nodes}
-  assigned: typing.Dict[int, int] = {}
   # Pre-sort clusters per node by ascending cost for best-first branching.
   pref = {v: [int(c) for c in np.argsort(cost[v])] for v in nodes}
-  backtracks = [0]
 
-  def _solve() -> bool:
+  def _solve(
+      assigned: typing.Dict[int, int],
+      backtracks: typing.List[int]) -> bool:
     if len(assigned) == len(nodes):
       return True
     if backtracks[0] >= max_backtracks:
@@ -455,7 +460,7 @@ def _backtrack_cl_color(
     # Pick unassigned node with fewest available colors (MRV), tie-break degree.
     best_v = -1
     best_avail: typing.List[int] = []
-    best_key = None
+    best_key: typing.Optional[typing.Tuple[int, int, float]] = None
     for v in nodes:
       if v in assigned:
         continue
@@ -470,7 +475,7 @@ def _backtrack_cl_color(
         best_avail = avail
     for c in best_avail:
       assigned[best_v] = c
-      if _solve():
+      if _solve(assigned, backtracks):
         return True
       del assigned[best_v]
       backtracks[0] += 1
@@ -478,7 +483,8 @@ def _backtrack_cl_color(
         return False
     return False
 
-  return assigned if _solve() else None
+  solution: typing.Dict[int, int] = {}
+  return solution if _solve(solution, [0]) else None
 
 
 def assign_with_cannot_link(
