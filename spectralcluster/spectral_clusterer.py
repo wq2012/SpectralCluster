@@ -1,10 +1,13 @@
 """A spectral clusterer class to perform clustering."""
 
+import inspect
 import numpy as np
+from scipy import sparse
 from sklearn.cluster import AgglomerativeClustering
 from spectralcluster import autotune
 from spectralcluster import constraint
 from spectralcluster import custom_distance_kmeans
+from spectralcluster import discretize
 from spectralcluster import fallback_clusterer
 from spectralcluster import laplacian
 from spectralcluster import refinement
@@ -44,7 +47,8 @@ class SpectralClusterer:
       affinity_function: typing.Callable = utils.compute_affinity_matrix,
       post_eigen_cluster_function: typing.Callable = (
           custom_distance_kmeans.run_kmeans),
-      random_state: int = 0):
+      random_state: int = 0,
+      alignment_cost_tol: float = 0.05):
     """Constructor of the clusterer.
 
     Args:
@@ -84,6 +88,9 @@ class SpectralClusterer:
         after the eigenvalue computations. This function must have the same
         signature as custom_distance_kmeans.run_kmeans
       random_state: random seed for k-means initialization
+      alignment_cost_tol: relative tolerance above minimum alignment cost when
+        ``eigengap_type == EigenGapType.AlignmentCost`` (Zelnik-Manor & Perona,
+        2004)
     """
     if min_clusters is not None and min_clusters < 1:
       raise ValueError("min_clusters must be >= 1")
@@ -115,10 +122,64 @@ class SpectralClusterer:
     self.affinity_function = affinity_function
     self.post_eigen_cluster_function = post_eigen_cluster_function
     self.random_state = random_state
+    self.alignment_cost_tol = alignment_cost_tol
+
+  @classmethod
+  def from_preset(cls, preset: str = "diarization", **overrides):
+    """Create a configured ``SpectralClusterer`` from a named preset.
+
+    Supported presets:
+      - ``"diarization"``: Adaptive GraphCut spectral clustering with AutoTune
+        for offline speaker diarization (default).
+      - ``"diarization_constrained"``: Speaker-turn constrained diarization
+        using E2CP + adaptive AutoTune.
+      - ``"general"``: General-purpose Auto-K clustering using Zelnik-Manor &
+        Perona (2004) self-tuning sparse affinity, alignment-cost K selection,
+        and pivoted-QR discretization.
+      - ``"icassp2018"``: Exact Wang et al. (ICASSP 2018) paper configuration.
+      - ``"turntodiarize"``: Exact Xia et al. (ICASSP 2022) configuration.
+      - ``"nme2019"``: Exact Park et al. (IEEE SPL 2019) NME-SC configuration.
+
+    Args:
+      preset: name of the preset
+      **overrides: keyword overrides passed to ``SpectralClusterer``
+
+    Returns:
+      a freshly constructed ``SpectralClusterer`` instance
+    """
+    from spectralcluster import configs
+    return configs.make_clusterer(preset, **overrides)
+
+  def get_params(self, deep: bool = True) -> typing.Dict[str, typing.Any]:
+    """Get parameters for this estimator (scikit-learn compatible)."""
+    del deep
+    sig = inspect.signature(self.__init__)
+    return {
+        name: getattr(self, name)
+        for name in sig.parameters
+        if name != "self"
+    }
+
+  def set_params(self, **params):
+    """Set parameters of this estimator (scikit-learn compatible)."""
+    valid = set(self.get_params(deep=False).keys())
+    for key, value in params.items():
+      if key not in valid:
+        raise ValueError(
+            "Invalid parameter '{}' for SpectralClusterer.".format(key))
+      setattr(self, key, value)
+    if self.min_clusters is not None and self.min_clusters < 1:
+      raise ValueError("min_clusters must be >= 1")
+    if self.max_clusters is not None and self.max_clusters < 1:
+      raise ValueError("max_clusters must be >= 1")
+    if (self.min_clusters is not None and self.max_clusters is not None and
+        self.min_clusters > self.max_clusters):
+      raise ValueError("min_clusters must be <= max_clusters")
+    return self
 
   def _compute_eigenvectors_ncluster(
       self,
-      affinity: np.ndarray,
+      affinity: typing.Union[np.ndarray, sparse.spmatrix],
       constraint_matrix: typing.Optional[np.ndarray] = None,
       p_percentile_override: typing.Optional[float] = None,
       refinement_sequence_override: typing.Optional[
@@ -129,10 +190,10 @@ class SpectralClusterer:
 
     Perform affinity refinement, eigen decomposition and sort eigenvectors by
     the real part of eigenvalues. Estimate the number of clusters using EigenGap
-    principle.
+    principle or eigenvector alignment cost.
 
     Args:
-      affinity: the affinity matrix of input data
+      affinity: the affinity matrix of input data (dense ndarray or sparse)
       constraint_matrix: numpy array of shape (n_samples, n_samples). The
         constraint matrix with prior information
       p_percentile_override: optional p_percentile override used during
@@ -146,7 +207,7 @@ class SpectralClusterer:
       eigenvectors: sorted eigenvectors. numpy array of shape
       (n_samples, K) where K <= n_samples
       n_clusters: number of clusters as an integer
-      max_delta_norm: normalized maximum eigen gap
+      max_delta_norm: normalized maximum eigen gap (or inverse alignment cost)
     """
     # Perform refinement operations on the affinity matrix.
     seq = (
@@ -154,6 +215,8 @@ class SpectralClusterer:
         if refinement_sequence_override is not None
         else self.refinement_options.refinement_sequence)
     if seq:
+      if sparse.issparse(affinity):
+        affinity = affinity.toarray()
       used_sorted = False
       for refinement_name in seq:
         if (p_percentile_override is not None and
@@ -180,13 +243,16 @@ class SpectralClusterer:
     if (self.constraint_options and
         not self.constraint_options.apply_before_refinement and
         constraint_matrix is not None):
+      if sparse.issparse(affinity):
+        affinity = affinity.toarray()
       # Perform the constraint operation after refinement
       affinity = self.constraint_options.constraint_operator.adjust_affinity(
           affinity, constraint_matrix)
 
     max_eigenvectors = None
+    is_sp = sparse.issparse(affinity)
     if (self.max_clusters is not None and
-        affinity.shape[0] >= utils._TRUNCATED_MIN_N):
+        (is_sp or affinity.shape[0] >= utils._TRUNCATED_MIN_N)):
       max_eigenvectors = max(
           self.max_clusters + 1,
           (self.min_clusters or 1))
@@ -195,29 +261,49 @@ class SpectralClusterer:
       # Perform eigen decomposition.
       (eigenvalues, eigenvectors) = utils.compute_sorted_eigenvectors(
           affinity, descend=True, max_eigenvectors=max_eigenvectors)
-      # Get number of clusters.
-      n_clusters, max_delta_norm = utils.compute_number_of_clusters(
-          eigenvalues,
-          max_clusters=self.max_clusters,
-          stop_eigenvalue=self.stop_eigenvalue,
-          eigengap_type=self.eigengap_type,
-          descend=True)
+      if self.eigengap_type == EigenGapType.AlignmentCost:
+        n_clusters, max_delta_norm = discretize.select_n_clusters_by_alignment(
+            eigenvectors,
+            min_clusters=(self.min_clusters or 2),
+            max_clusters=self.max_clusters,
+            tol=self.alignment_cost_tol)
+      else:
+        # Get number of clusters.
+        n_clusters, max_delta_norm = utils.compute_number_of_clusters(
+            eigenvalues,
+            max_clusters=self.max_clusters,
+            stop_eigenvalue=self.stop_eigenvalue,
+            eigengap_type=self.eigengap_type,
+            descend=True)
     else:
       # Fast symmetric reduction for RandomWalk Laplacian when affinity is
       # real symmetric with strictly positive degrees: L_rw u = lambda u <=>
       # L_sym (D^{1/2} u) = lambda (D^{1/2} u).
       use_sym_rw = False
       inv_sqrt_deg = None
-      if (self.laplacian_type == LaplacianType.RandomWalk and
-          np.isrealobj(affinity) and
-          np.all(np.isfinite(affinity)) and
-          np.allclose(affinity, affinity.T)):
-        deg = np.sum(affinity, axis=1)
-        if np.all(deg > 1e-6):
-          use_sym_rw = True
-          inv_sqrt_deg = 1.0 / np.sqrt(deg)
-          laplacian_norm = laplacian.compute_laplacian(
-              affinity, laplacian_type=LaplacianType.GraphCut)
+      if self.laplacian_type == LaplacianType.RandomWalk:
+        if is_sp:
+          deg = np.asarray(affinity.sum(axis=1)).ravel()
+          if np.all(deg > 1e-6):
+            use_sym_rw = True
+            inv_sqrt_deg = 1.0 / np.sqrt(deg)
+            laplacian_norm = laplacian.compute_laplacian(
+                affinity, laplacian_type=LaplacianType.GraphCut)
+          else:
+            laplacian_norm = laplacian.compute_laplacian(
+                affinity, laplacian_type=self.laplacian_type)
+        elif (np.isrealobj(affinity) and
+              np.all(np.isfinite(affinity)) and
+              np.allclose(affinity, affinity.T)):
+          deg = np.sum(affinity, axis=1)
+          if np.all(deg > 1e-6):
+            use_sym_rw = True
+            inv_sqrt_deg = 1.0 / np.sqrt(deg)
+            laplacian_norm = laplacian.compute_laplacian(
+                affinity, laplacian_type=LaplacianType.GraphCut)
+          else:
+            laplacian_norm = laplacian.compute_laplacian(
+                affinity, laplacian_type=self.laplacian_type)
         else:
           laplacian_norm = laplacian.compute_laplacian(
               affinity, laplacian_type=self.laplacian_type)
@@ -231,33 +317,39 @@ class SpectralClusterer:
         eigenvectors = inv_sqrt_deg[:, None] * eigenvectors
         col_norms = np.linalg.norm(eigenvectors, axis=0, keepdims=True)
         eigenvectors = eigenvectors / np.maximum(col_norms, utils.EPS)
-      max_ev = None
-      if (self.eigengap_type == EigenGapType.NormalizedDiff and
-          eigenvalues.shape[0] < laplacian_norm.shape[0]):
-        max_ev = utils.compute_max_eigenvalue(laplacian_norm)
-      # Get number of clusters. Eigen values are sorted in an ascending order
-      n_clusters, max_delta_norm = utils.compute_number_of_clusters(
-          eigenvalues,
-          max_clusters=self.max_clusters,
-          eigengap_type=self.eigengap_type,
-          descend=False,
-          max_eigenvalue=max_ev)
+      if self.eigengap_type == EigenGapType.AlignmentCost:
+        n_clusters, max_delta_norm = discretize.select_n_clusters_by_alignment(
+            eigenvectors,
+            min_clusters=(self.min_clusters or 2),
+            max_clusters=self.max_clusters,
+            tol=self.alignment_cost_tol)
+      else:
+        max_ev = None
+        if (self.eigengap_type == EigenGapType.NormalizedDiff and
+            eigenvalues.shape[0] < laplacian_norm.shape[0]):
+          max_ev = utils.compute_max_eigenvalue(laplacian_norm)
+        # Get number of clusters. Eigen values are sorted in an ascending order
+        n_clusters, max_delta_norm = utils.compute_number_of_clusters(
+            eigenvalues,
+            max_clusters=self.max_clusters,
+            eigengap_type=self.eigengap_type,
+            descend=False,
+            max_eigenvalue=max_ev)
     return eigenvectors, n_clusters, max_delta_norm
 
-  def _reduce_size_and_predict(self, embeddings: np.ndarray) -> np.ndarray:
+  def _reduce_size_and_predict(
+      self,
+      embeddings: np.ndarray,
+      sample_weight: typing.Optional[np.ndarray] = None) -> np.ndarray:
     """Reduce the input size, then run spectral clustering.
 
     Args:
       embeddings: numpy array of shape (n_samples, n_features)
+      sample_weight: optional non-negative sample weights of shape (n_samples,)
 
     Returns:
       labels: numpy array of shape (n_samples,)
     """
-    # Run AHC on the input to reduce the size.
-    # Note that linkage needs to be "complete", because "average" and "single"
-    # do not work very well here.
-    # Alternatively, we can use "euclidean" and "ward", but that requires
-    # that the inputs are L2 normalized first.
     ahc = AgglomerativeClustering(
         n_clusters=self.max_spectral_size,
         metric="cosine",
@@ -265,29 +357,62 @@ class SpectralClusterer:
     ahc_labels = ahc.fit_predict(embeddings)
 
     # Compute the centroids of the AHC clusters.
-    ahc_centroids = utils.get_cluster_centroids(embeddings, ahc_labels)
+    ahc_centroids = utils.get_cluster_centroids(
+        embeddings, ahc_labels, weights=sample_weight)
+
+    centroid_weights = None
+    if sample_weight is not None:
+      n_c = ahc_centroids.shape[0]
+      centroid_weights = np.bincount(
+          np.asarray(ahc_labels, dtype=np.intp),
+          weights=np.asarray(sample_weight, dtype=np.float64),
+          minlength=n_c)
 
     # Run spectral clustering on AHC centroids.
-    spectral_labels = self.predict(ahc_centroids)
+    spectral_labels = self.predict(
+        ahc_centroids, sample_weight=centroid_weights)
 
     # Convert spectral labels to final labels.
     final_labels = utils.chain_labels(ahc_labels, spectral_labels)
-
+    self.labels_ = final_labels
+    self.n_clusters_ = int(np.unique(final_labels).size)
     return final_labels
+
+  def _apply_sample_weight(
+      self,
+      affinity: typing.Union[np.ndarray, sparse.spmatrix],
+      sample_weight: np.ndarray) -> typing.Union[np.ndarray, sparse.spmatrix]:
+    """Scale affinity entries symmetrically by sqrt(w_i * w_j)."""
+    w = np.asarray(sample_weight, dtype=np.float64).reshape(-1)
+    if w.shape[0] != affinity.shape[0]:
+      raise ValueError("sample_weight must have length equal to n_samples")
+    if np.any(w < 0) or not np.all(np.isfinite(w)):
+      raise ValueError("sample_weight must contain finite non-negative values")
+    mean_w = float(np.mean(w))
+    if mean_w <= utils.EPS:
+      return affinity
+    sqrt_w = np.sqrt(w / mean_w)
+    if sparse.issparse(affinity):
+      scale = sparse.diags(sqrt_w, format="csr")
+      return (scale @ affinity.tocsr() @ scale).tocsr()
+    return sqrt_w[:, None] * affinity * sqrt_w[None, :]
 
   def predict_with_affinity(
       self,
-      affinity: np.ndarray,
+      affinity: typing.Union[np.ndarray, sparse.spmatrix],
       constraint_matrix: typing.Optional[np.ndarray] = None,
-      embeddings: typing.Optional[np.ndarray] = None) -> np.ndarray:
+      embeddings: typing.Optional[np.ndarray] = None,
+      sample_weight: typing.Optional[np.ndarray] = None) -> np.ndarray:
     """Perform spectral clustering directly on a precomputed affinity matrix.
 
     Args:
-      affinity: numpy array of shape (n_samples, n_samples)
+      affinity: numpy array or scipy sparse matrix of shape
+        (n_samples, n_samples)
       constraint_matrix: numpy array of shape (n_samples, n_samples). The
         constraint matrix with prior information
       embeddings: optional numpy array of shape (n_samples, n_features), only
         used if single_cluster_condition is FallbackClusterer
+      sample_weight: optional non-negative sample weights of shape (n_samples,)
 
     Returns:
       labels: numpy array of shape (n_samples,)
@@ -296,16 +421,26 @@ class SpectralClusterer:
       TypeError: if affinity has wrong type
       ValueError: if affinity has wrong shape
     """
-    if not isinstance(affinity, np.ndarray):
-      raise TypeError("affinity must be a numpy array")
+    is_sp = sparse.issparse(affinity)
+    if not isinstance(affinity, np.ndarray) and not is_sp:
+      raise TypeError("affinity must be a numpy array or sparse matrix")
     if len(affinity.shape) != 2 or affinity.shape[0] != affinity.shape[1]:
       raise ValueError("affinity must be a 2D square matrix")
 
     num_embeddings = affinity.shape[0]
+    self.best_p_percentile_ = None
+    self.max_eigengap_ = None
     if num_embeddings == 0:
-      return np.array([], dtype=int)
+      self.labels_ = np.array([], dtype=int)
+      self.n_clusters_ = 0
+      return self.labels_
     if num_embeddings == 1:
-      return np.array([0], dtype=int)
+      self.labels_ = np.array([0], dtype=int)
+      self.n_clusters_ = 1
+      return self.labels_
+
+    if sample_weight is not None:
+      affinity = self._apply_sample_weight(affinity, sample_weight)
 
     # Make single-vs-multi cluster(s) decision.
     if self.min_clusters == 1:
@@ -316,14 +451,21 @@ class SpectralClusterer:
               self.fallback_options.single_cluster_affinity_diagonal_offset +
               1)):
         can_check_single = False
-      if can_check_single and fallback_clusterer.check_single_cluster(
-              self.fallback_options, embeddings, affinity):
-        return np.zeros(num_embeddings, dtype=int)
+      if can_check_single:
+        aff_for_check = affinity.toarray() if is_sp else affinity
+        if fallback_clusterer.check_single_cluster(
+                self.fallback_options, embeddings, aff_for_check):
+          self.labels_ = np.zeros(num_embeddings, dtype=int)
+          self.n_clusters_ = 1
+          return self.labels_
 
     # Apply constraint.
     if (self.constraint_options and
         self.constraint_options.apply_before_refinement and
         constraint_matrix is not None):
+      if is_sp:
+        affinity = affinity.toarray()
+        is_sp = False
       # Perform the constraint operation before refinement
       affinity = self.constraint_options.constraint_operator.adjust_affinity(
           affinity, constraint_matrix)
@@ -336,6 +478,9 @@ class SpectralClusterer:
         raise ValueError(
             "AutoTune is only effective when the refinement sequence "
             "contains RowWiseThreshold")
+      if is_sp:
+        affinity = affinity.toarray()
+        is_sp = False
 
       # Pre-compute refinement steps before RowWiseThreshold once, and
       # pre-sort rows once when Percentile thresholding is used.
@@ -375,12 +520,15 @@ class SpectralClusterer:
         return ratio, eigenvectors, n_clusters
 
       eigenvectors, n_clusters, best_p_percentile = self.autotune.tune(
-          p_percentile_to_ratio)
+          p_percentile_to_ratio, n_samples=num_embeddings)
       self.refinement_options.p_percentile = best_p_percentile
+      self.best_p_percentile_ = float(best_p_percentile)
     else:
       # Do not use Auto-tune.
-      eigenvectors, n_clusters, _ = self._compute_eigenvectors_ncluster(
-          affinity, constraint_matrix)
+      (eigenvectors, n_clusters,
+       max_delta_norm) = self._compute_eigenvectors_ncluster(
+           affinity, constraint_matrix)
+      self.max_eigengap_ = float(max_delta_norm)
 
     if self.min_clusters is not None:
       n_clusters = max(n_clusters, self.min_clusters)
@@ -399,23 +547,31 @@ class SpectralClusterer:
 
     # Run clustering algorithm on spectral embeddings. This defaults
     # to customized K-means.
-    if self.post_eigen_cluster_function is custom_distance_kmeans.run_kmeans:
-      return self.post_eigen_cluster_function(
+    if self.post_eigen_cluster_function in (
+        custom_distance_kmeans.run_kmeans,
+        discretize.run_cluster_qr,
+        discretize.run_discretize):
+      labels = self.post_eigen_cluster_function(
           spectral_embeddings=spectral_embeddings,
           n_clusters=n_clusters,
           custom_dist=self.custom_dist,
           max_iter=self.max_iter,
           random_state=self.random_state)
-    return self.post_eigen_cluster_function(
-        spectral_embeddings=spectral_embeddings,
-        n_clusters=n_clusters,
-        custom_dist=self.custom_dist,
-        max_iter=self.max_iter)
+    else:
+      labels = self.post_eigen_cluster_function(
+          spectral_embeddings=spectral_embeddings,
+          n_clusters=n_clusters,
+          custom_dist=self.custom_dist,
+          max_iter=self.max_iter)
+    self.labels_ = labels
+    self.n_clusters_ = int(n_clusters)
+    return labels
 
   def predict(
       self,
       embeddings: np.ndarray,
-      constraint_matrix: typing.Optional[np.ndarray] = None) -> np.ndarray:
+      constraint_matrix: typing.Optional[np.ndarray] = None,
+      sample_weight: typing.Optional[np.ndarray] = None) -> np.ndarray:
     """Perform spectral clustering on data embeddings.
 
     The spectral clustering is performed on an affinity matrix.
@@ -424,6 +580,7 @@ class SpectralClusterer:
       embeddings: numpy array of shape (n_samples, n_features)
       constraint_matrix: numpy array of shape (n_samples, n_samples). The
         constraint matrix with prior information
+      sample_weight: optional non-negative sample weights of shape (n_samples,)
 
     Returns:
       labels: numpy array of shape (n_samples,)
@@ -440,16 +597,23 @@ class SpectralClusterer:
 
     num_embeddings = embeddings.shape[0]
     if num_embeddings == 0:
-      return np.array([], dtype=int)
+      self.labels_ = np.array([], dtype=int)
+      self.n_clusters_ = 0
+      return self.labels_
     if num_embeddings == 1:
-      return np.array([0], dtype=int)
+      self.labels_ = np.array([0], dtype=int)
+      self.n_clusters_ = 1
+      return self.labels_
 
     # Check whether we need to run fallback clusterer instead.
     if (num_embeddings <
         self.fallback_options.spectral_min_embeddings):
       temp_clusterer = fallback_clusterer.FallbackClusterer(
           self.fallback_options)
-      return temp_clusterer.predict(embeddings)
+      labels = temp_clusterer.predict(embeddings)
+      self.labels_ = labels
+      self.n_clusters_ = int(np.unique(labels).size)
+      return labels
 
     # Check whether the input size is too big for running spectral clustering.
     if (self.max_spectral_size is not None
@@ -462,26 +626,64 @@ class SpectralClusterer:
          (self.min_clusters and self.max_spectral_size <= self.min_clusters)):
         raise ValueError(
             "max_spectral_size should be a relatively big number")
-      return self._reduce_size_and_predict(embeddings)
+      return self._reduce_size_and_predict(
+          embeddings, sample_weight=sample_weight)
 
     # Compute affinity matrix.
     affinity = self.affinity_function(embeddings)
 
     return self.predict_with_affinity(
-        affinity, constraint_matrix=constraint_matrix, embeddings=embeddings)
+        affinity,
+        constraint_matrix=constraint_matrix,
+        embeddings=embeddings,
+        sample_weight=sample_weight)
+
+  def fit(
+      self,
+      embeddings: np.ndarray,
+      y: typing.Any = None,
+      constraint_matrix: typing.Optional[np.ndarray] = None,
+      sample_weight: typing.Optional[np.ndarray] = None):
+    """Fit spectral clustering on data embeddings (scikit-learn compatible).
+
+    Sets ``labels_`` and ``n_clusters_`` and returns ``self``.
+
+    Args:
+      embeddings: numpy array of shape (n_samples, n_features)
+      y: ignored (kept for scikit-learn estimator compatibility)
+      constraint_matrix: optional pairwise constraint matrix
+      sample_weight: optional non-negative sample weights
+
+    Returns:
+      self
+    """
+    del y
+    self.predict(
+        embeddings,
+        constraint_matrix=constraint_matrix,
+        sample_weight=sample_weight)
+    return self
 
   def fit_predict(
       self,
       embeddings: np.ndarray,
-      constraint_matrix: typing.Optional[np.ndarray] = None) -> np.ndarray:
+      constraint_matrix: typing.Optional[np.ndarray] = None,
+      y: typing.Any = None,
+      sample_weight: typing.Optional[np.ndarray] = None) -> np.ndarray:
     """Perform spectral clustering on data embeddings (sklearn-compatible).
 
     Args:
       embeddings: numpy array of shape (n_samples, n_features)
       constraint_matrix: numpy array of shape (n_samples, n_samples). The
         constraint matrix with prior information
+      y: ignored (kept for scikit-learn compatibility)
+      sample_weight: optional non-negative sample weights
 
     Returns:
       labels: numpy array of shape (n_samples,)
     """
-    return self.predict(embeddings, constraint_matrix=constraint_matrix)
+    del y
+    return self.predict(
+        embeddings,
+        constraint_matrix=constraint_matrix,
+        sample_weight=sample_weight)

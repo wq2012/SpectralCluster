@@ -1,9 +1,11 @@
 """__init__ file."""
 
+from . import affinity
 from . import autotune
 from . import configs
 from . import constraint
 from . import custom_distance_kmeans
+from . import discretize
 from . import fallback_clusterer
 from . import laplacian
 from . import multi_stage_clusterer
@@ -14,6 +16,8 @@ from . import utils
 
 __version__ = "0.2.24"
 
+AffinityType = affinity.AffinityType
+
 AutoTune = autotune.AutoTune
 AutoTuneProxy = autotune.AutoTuneProxy
 
@@ -23,6 +27,9 @@ ConstraintMatrix = constraint.ConstraintMatrix
 IntegrationType = constraint.IntegrationType
 
 CustomKMeans = custom_distance_kmeans.CustomKMeans
+
+run_cluster_qr = discretize.run_cluster_qr
+run_discretize = discretize.run_discretize
 
 FallbackClusterer = fallback_clusterer.FallbackClusterer
 FallbackOptions = fallback_clusterer.FallbackOptions
@@ -47,9 +54,11 @@ EigenGapType = utils.EigenGapType
 
 ICASSP2018_REFINEMENT_SEQUENCE = configs.ICASSP2018_REFINEMENT_SEQUENCE
 TURNTODIARIZE_REFINEMENT_SEQUENCE = configs.TURNTODIARIZE_REFINEMENT_SEQUENCE
+NME2019_REFINEMENT_SEQUENCE = configs.NME2019_REFINEMENT_SEQUENCE
 
 __all__ = [
     "__version__",
+    "AffinityType",
     "AutoTune",
     "AutoTuneProxy",
     "ConstraintMatrix",
@@ -65,6 +74,7 @@ __all__ = [
     "IntegrationType",
     "LaplacianType",
     "MultiStageClusterer",
+    "NME2019_REFINEMENT_SEQUENCE",
     "NaiveClusterer",
     "RefinementName",
     "RefinementOptions",
@@ -73,15 +83,19 @@ __all__ = [
     "SymmetrizeType",
     "TURNTODIARIZE_REFINEMENT_SEQUENCE",
     "ThresholdType",
+    "affinity",
     "autotune",
     "configs",
     "constraint",
     "custom_distance_kmeans",
+    "discretize",
     "fallback_clusterer",
     "laplacian",
     "multi_stage_clusterer",
     "naive_clusterer",
     "refinement",
+    "run_cluster_qr",
+    "run_discretize",
     "spectral_clusterer",
     "utils",
 ]
