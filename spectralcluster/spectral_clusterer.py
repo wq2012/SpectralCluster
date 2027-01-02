@@ -1,8 +1,10 @@
 """A spectral clusterer class to perform clustering."""
 
+import collections.abc
 import inspect
 import warnings
 import numpy as np
+from scipy import optimize
 from scipy import sparse
 from sklearn.cluster import AgglomerativeClustering
 from spectralcluster import autotune
@@ -135,6 +137,7 @@ class SpectralClusterer:
     self.eigengap_reg = eigengap_reg
     self.vbx_options = vbx_options
     self.proba_: typing.Optional[np.ndarray] = None
+    self.speaker_names_: typing.Optional[typing.Dict[int, str]] = None
 
   @classmethod
   def from_preset(cls, preset: str = "diarization", **overrides):
@@ -1014,3 +1017,246 @@ class SpectralClusterer:
         embeddings,
         constraint_matrix=constraint_matrix,
         sample_weight=sample_weight)
+
+  def predict_proba(
+      self,
+      embeddings: np.ndarray,
+      constraint_matrix: typing.Optional[np.ndarray] = None,
+      sample_weight: typing.Optional[np.ndarray] = None,
+      temperature: float = 0.12) -> np.ndarray:
+    """Estimate calibrated per-sample cluster assignment probabilities.
+
+    When ``vbx_options`` is configured, returns the exact Variational Bayes HMM
+    posterior responsibilities ``gamma``. Otherwise, computes temperature-scaled
+    cosine softmax posteriors against the weighted L2-normalized cluster
+    centroids discovered by ``predict()``.
+
+    Args:
+      embeddings: numpy array of shape (n_samples, n_features)
+      constraint_matrix: optional pairwise constraint matrix
+      sample_weight: optional non-negative sample weights
+      temperature: positive softmax temperature for non-VBx cosine posteriors
+
+    Returns:
+      proba: float64 array of shape (n_samples, n_clusters) with rows summing
+        to 1.0 (or shape (0, 0) when n_samples == 0)
+    """
+    if temperature <= 0:
+      raise ValueError("temperature must be > 0")
+    labels = self.predict(
+        embeddings,
+        constraint_matrix=constraint_matrix,
+        sample_weight=sample_weight)
+    n_samples = embeddings.shape[0]
+    if n_samples == 0:
+      empty = np.zeros((0, 0), dtype=np.float64)
+      self.proba_ = empty
+      return empty
+    if self.proba_ is not None and self.proba_.shape[0] == n_samples:
+      return self.proba_.copy()
+
+    uniq, inv = np.unique(labels, return_inverse=True)
+    n_clusters = int(uniq.size)
+    if n_clusters <= 1:
+      ones = np.ones((n_samples, 1), dtype=np.float64)
+      self.proba_ = ones
+      return ones
+
+    emb_f = np.asarray(embeddings, dtype=np.float64)
+    norms = np.linalg.norm(emb_f, axis=1, keepdims=True)
+    unit = emb_f / np.maximum(norms, utils.EPS)
+    centroids = utils.get_cluster_centroids(
+        unit, inv, weights=sample_weight)
+    c_norms = np.linalg.norm(centroids, axis=1, keepdims=True)
+    centroids = centroids / np.maximum(c_norms, utils.EPS)
+
+    logits = np.matmul(unit, centroids.T) / float(temperature)
+    logits -= np.max(logits, axis=1, keepdims=True)
+    probs = np.exp(np.maximum(logits, -700.0))
+    probs /= np.maximum(np.sum(probs, axis=1, keepdims=True), 1e-300)
+    self.proba_ = probs
+    return probs.copy()
+
+  def predict_top_k(
+      self,
+      embeddings: np.ndarray,
+      top_k: int = 2,
+      min_prob: float = 0.0,
+      constraint_matrix: typing.Optional[np.ndarray] = None,
+      sample_weight: typing.Optional[np.ndarray] = None,
+      temperature: float = 0.12) -> typing.Tuple[np.ndarray, np.ndarray]:
+    """Return top-k cluster assignments and probabilities per sample.
+
+    Useful for overlap-aware speaker diarization: secondary speakers whose
+    posterior probability exceeds ``min_prob`` indicate overlapping speech.
+
+    Args:
+      embeddings: numpy array of shape (n_samples, n_features)
+      top_k: number of top clusters to return per sample (>= 1)
+      min_prob: minimum probability threshold for ranks >= 1; secondary entries
+        below ``min_prob`` receive label ``-1`` (rank 0 is always retained)
+      constraint_matrix: optional pairwise constraint matrix
+      sample_weight: optional non-negative sample weights
+      temperature: softmax temperature passed to ``predict_proba``
+
+    Returns:
+      top_labels: int array of shape (n_samples, min(top_k, n_clusters))
+      top_probs: float64 array of shape (n_samples, min(top_k, n_clusters))
+    """
+    if top_k < 1:
+      raise ValueError("top_k must be >= 1")
+    if min_prob < 0.0 or min_prob > 1.0:
+      raise ValueError("min_prob must be in [0.0, 1.0]")
+    proba = self.predict_proba(
+        embeddings,
+        constraint_matrix=constraint_matrix,
+        sample_weight=sample_weight,
+        temperature=temperature)
+    n_samples, n_clusters = proba.shape
+    if n_samples == 0 or n_clusters == 0:
+      return (
+          np.zeros((n_samples, 0), dtype=int),
+          np.zeros((n_samples, 0), dtype=np.float64))
+    k_ret = min(int(top_k), n_clusters)
+    order = np.argsort(-proba, axis=1)[:, :k_ret]
+    top_probs = np.take_along_axis(proba, order, axis=1)
+    top_labels = order.astype(int)
+    if min_prob > 0.0 and k_ret > 1:
+      mask_low = top_probs[:, 1:] < min_prob
+      top_labels[:, 1:][mask_low] = -1
+    return top_labels, top_probs
+
+  def predict_with_enrollment(
+      self,
+      embeddings: np.ndarray,
+      enrollment_embeddings: typing.Union[
+          np.ndarray, typing.Mapping[str, np.ndarray]],
+      enrollment_threshold: float = 0.50,
+      constraint_matrix: typing.Optional[np.ndarray] = None,
+      sample_weight: typing.Optional[np.ndarray] = None,
+      unknown_prefix: str = "unknown_") -> typing.Tuple[
+          np.ndarray, typing.Dict[int, str]]:
+    """Semi-supervised clustering with enrolled speaker voiceprints.
+
+    Clusters ``embeddings`` with automatic speaker-count estimation, then solves
+    optimal threshold-gated Hungarian matching between discovered cluster
+    centroids and enrolled speaker prototypes:
+
+    - Present enrolled speakers receive deterministic integer IDs ``0..M-1``
+      matching their enrollment order (with their registered names).
+    - Absent enrolled speakers receive zero audio assignments (preventing
+      false alarms when an enrolled user does not speak).
+    - Unenrolled / unknown speakers are discovered automatically and assigned
+      IDs ``M, M+1, ...`` named ``f"{unknown_prefix}0"``, etc.
+
+    Args:
+      embeddings: 2D array of shape (n_samples, n_features)
+      enrollment_embeddings: either a mapping ``{speaker_name: embedding}``
+        where each value has shape ``(n_features,)`` or ``(n_utts, n_features)``
+        (automatically averaged and L2-normalized), or a 1D/2D numpy array of
+        shape ``(n_features,)`` or ``(n_enrolled, n_features)``
+      enrollment_threshold: minimum cosine similarity in ``[-1, 1]`` between an
+        enrolled prototype and a cluster centroid to accept the identity match
+      constraint_matrix: optional pairwise constraint matrix on ``embeddings``
+      sample_weight: optional non-negative sample weights on ``embeddings``
+      unknown_prefix: name prefix for newly discovered unenrolled speakers
+
+    Returns:
+      labels: int array of shape (n_samples,)
+      label_to_name: dictionary mapping each assigned label ID to speaker name
+    """
+    if not isinstance(embeddings, np.ndarray) or embeddings.ndim != 2:
+      raise ValueError("embeddings must be a 2-dimensional numpy array")
+    if not (-1.0 <= enrollment_threshold <= 1.0):
+      raise ValueError("enrollment_threshold must be in [-1.0, 1.0]")
+
+    n_samples, n_features = embeddings.shape
+    enrolled_names: typing.List[str] = []
+    proto_list: typing.List[np.ndarray] = []
+
+    if isinstance(enrollment_embeddings, collections.abc.Mapping):
+      if not enrollment_embeddings:
+        raise ValueError("enrollment_embeddings must not be empty")
+      for name, vec in enrollment_embeddings.items():
+        arr = np.asarray(vec, dtype=np.float64)
+        if arr.ndim == 1:
+          proto = arr
+        elif arr.ndim == 2 and arr.shape[0] >= 1:
+          v_norms = np.linalg.norm(arr, axis=1, keepdims=True)
+          proto = np.mean(arr / np.maximum(v_norms, utils.EPS), axis=0)
+        else:
+          raise ValueError(
+              "Each enrollment entry must be a 1D or non-empty 2D array")
+        if proto.shape[0] != n_features:
+          raise ValueError(
+              "Enrollment feature dim {} does not match embeddings dim {}"
+              .format(proto.shape[0], n_features))
+        proto = proto / max(float(np.linalg.norm(proto)), utils.EPS)
+        enrolled_names.append(str(name))
+        proto_list.append(proto)
+    else:
+      arr = np.asarray(enrollment_embeddings, dtype=np.float64)
+      if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+      if arr.ndim != 2 or arr.shape[0] == 0:
+        raise ValueError(
+            "enrollment_embeddings must be a non-empty 1D or 2D array")
+      if arr.shape[1] != n_features:
+        raise ValueError(
+            "Enrollment feature dim {} does not match embeddings dim {}"
+            .format(arr.shape[1], n_features))
+      v_norms = np.linalg.norm(arr, axis=1, keepdims=True)
+      normed = arr / np.maximum(v_norms, utils.EPS)
+      for idx in range(normed.shape[0]):
+        enrolled_names.append("enrolled_{}".format(idx))
+        proto_list.append(normed[idx])
+
+    if n_samples == 0:
+      empty_y = np.array([], dtype=int)
+      self.labels_ = empty_y
+      self.n_clusters_ = 0
+      self.speaker_names_ = {}
+      return empty_y, {}
+
+    raw_labels = self.predict(
+        embeddings,
+        constraint_matrix=constraint_matrix,
+        sample_weight=sample_weight)
+    _, compact = np.unique(raw_labels, return_inverse=True)
+
+    emb_f = np.asarray(embeddings, dtype=np.float64)
+    norms = np.linalg.norm(emb_f, axis=1, keepdims=True)
+    unit = emb_f / np.maximum(norms, utils.EPS)
+    centroids = utils.get_cluster_centroids(
+        unit, compact, weights=sample_weight)
+    c_norms = np.linalg.norm(centroids, axis=1, keepdims=True)
+    centroids = centroids / np.maximum(c_norms, utils.EPS)
+
+    proto_mat = np.vstack(proto_list)
+    n_enrolled = proto_mat.shape[0]
+    sim_ec = np.matmul(proto_mat, centroids.T)
+
+    row_ind, col_ind = optimize.linear_sum_assignment(sim_ec, maximize=True)
+    cid_to_new: typing.Dict[int, int] = {}
+    label_to_name: typing.Dict[int, str] = {}
+    for m_idx, c_idx in zip(row_ind, col_ind):
+      if float(sim_ec[m_idx, c_idx]) >= enrollment_threshold:
+        cid_to_new[int(c_idx)] = int(m_idx)
+        label_to_name[int(m_idx)] = enrolled_names[int(m_idx)]
+
+    next_id = n_enrolled
+    unk_count = 0
+    out_labels = np.empty(n_samples, dtype=int)
+    for i, c_val in enumerate(compact):
+      ci = int(c_val)
+      if ci not in cid_to_new:
+        cid_to_new[ci] = next_id
+        label_to_name[next_id] = "{}{}".format(unknown_prefix, unk_count)
+        next_id += 1
+        unk_count += 1
+      out_labels[i] = cid_to_new[ci]
+
+    self.labels_ = out_labels
+    self.n_clusters_ = int(np.unique(out_labels).size)
+    self.speaker_names_ = label_to_name
+    return out_labels, label_to_name
