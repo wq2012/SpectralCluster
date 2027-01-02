@@ -19,13 +19,13 @@ Fast, pure-NumPy/SciPy **Auto-K**, **Constrained (Soft & Hard)**, and **Real-Tim
 
 - [Installation](#installation)
 - [Quick Start](#quick-start)
-  - [1. Offline Speaker Diarization](#1-offline-speaker-diarization-auto-k-115-speakers)
-  - [2. Constrained Clustering (Soft vs. Hard)](#2-constrained-clustering-soft-vs-100-enforced-hard-mlcl)
-  - [3. Real-Time Streaming Speaker Diarization](#3-real-time-streaming-speaker-diarization-weightedward-multi-stage)
-  - [4. General-Purpose Auto-K Clustering](#4-general-purpose-auto-k-clustering-scikit-learn-compatible)
+  - [1. Offline Speaker Diarization](#1-offline-speaker-diarization)
+  - [2. Constrained Clustering](#2-constrained-clustering)
+  - [3. Real-Time Streaming Speaker Diarization](#3-real-time-streaming-speaker-diarization)
+  - [4. General-Purpose Auto-K Clustering](#4-general-purpose-auto-k-clustering)
   - [5. Exact Paper Reproductions](#5-exact-paper-reproductions)
-- [Headline Benchmark Highlights](#headline-benchmark-highlights-single-cpu-thread)
-- [Documentation & Guides](#documentation--guides)
+- [Headline Benchmarks](#headline-benchmarks)
+- [Documentation and Guides](#documentation-and-guides)
 - [Release History](#release-history)
 - [Video Walkthroughs](#video-walkthroughs)
 - [Related Open-Source Ecosystem](#related-open-source-ecosystem)
@@ -44,7 +44,7 @@ pip install spectralcluster
 
 ## Quick Start
 
-### 1. Offline Speaker Diarization (Auto-K, 1–15 Speakers)
+### 1. Offline Speaker Diarization
 
 ```python
 from spectralcluster import SpectralClusterer
@@ -56,7 +56,7 @@ print(clusterer.n_clusters_)            # estimated speaker count
 
 *For reverberant far-field audio (e.g., AMI SDM) or duration-weighted turns (`sample_weight`), see [guides/DIARIZATION.md](https://github.com/wq2012/SpectralCluster/blob/master/guides/DIARIZATION.md).*
 
-### 2. Constrained Clustering (Soft vs. 100% Enforced Hard ML/CL)
+### 2. Constrained Clustering
 
 ```python
 from spectralcluster import ConstraintMatrix, SpectralClusterer
@@ -73,7 +73,7 @@ hard_labels = SpectralClusterer.from_preset("diarization_hard_constrained").pred
     embeddings, constraint_matrix=C, sample_weight=durations)
 ```
 
-### 3. Real-Time Streaming Speaker Diarization (WeightedWard Multi-Stage)
+### 3. Real-Time Streaming Speaker Diarization
 
 ```python
 from spectralcluster import MultiStageClusterer
@@ -83,7 +83,7 @@ for embedding in embedding_stream:
   labels = stream_clusterer.streaming_predict(embedding)
 ```
 
-### 4. General-Purpose Auto-K Clustering (scikit-learn Compatible)
+### 4. General-Purpose Auto-K Clustering
 
 ```python
 from spectralcluster import SpectralClusterer
@@ -105,7 +105,7 @@ ms22     = MultiStageClusterer.from_preset("multistage2022") # Wang et al., arXi
 
 ---
 
-## Headline Benchmark Highlights (Single CPU Thread)
+## Headline Benchmarks
 
 Real speaker embeddings extracted with [FlaxSpeaker](https://github.com/wq2012/FlaxSpeaker) ONNX on full **AMI Test** (16 meetings, ~9.1 h) and **VoxConverse Dev** (60 sessions, 1–17 speakers), plus 8 standard non-audio benchmarks:
 
@@ -123,7 +123,7 @@ Full 6-table results and methodology: **[guides/BENCHMARKS.md](https://github.co
 
 ---
 
-## Documentation & Guides
+## Documentation and Guides
 
 - **[Speaker Diarization Guide](https://github.com/wq2012/SpectralCluster/blob/master/guides/DIARIZATION.md)** — Close-talk, far-field (AMI SDM), duration-weighted turns, soft vs. hard constraints, and end-to-end open-source pipeline.
 - **[Streaming Multi-Stage Guide](https://github.com/wq2012/SpectralCluster/blob/master/guides/STREAMING.md)** — Bounded-memory `MultiStageClusterer`, `WeightedWard` vs. `CompleteLinkage`, and latency/memory tuning.
