@@ -6,6 +6,7 @@
 [![Downloads](https://static.pepy.tech/badge/spectralcluster)](https://www.pepy.tech/projects/spectralcluster)
 [![codecov](https://codecov.io/gh/wq2012/SpectralCluster/branch/master/graph/badge.svg)](https://codecov.io/gh/wq2012/SpectralCluster)
 [![API Documentation](https://img.shields.io/badge/api-documentation-blue.svg)](https://wq2012.github.io/SpectralCluster)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/wq2012/SpectralCluster/blob/master/notebooks/spectralcluster_quickstart.ipynb)
 
 Fast, pure-NumPy/SciPy **Auto-K**, **Constrained (Soft & Hard)**, and **Real-Time Streaming** Spectral Clustering in Python — engineered first for **Speaker Diarization** and generalized for **arbitrary tabular, manifold, and embedding clustering**.
 
@@ -43,6 +44,8 @@ pip install spectralcluster
 ---
 
 ## Quick Start
+
+Try every `v1.1.0` feature interactively in your browser (runs in ~15 s on free CPU): [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/wq2012/SpectralCluster/blob/master/notebooks/spectralcluster_quickstart.ipynb)
 
 ### 1. Offline Speaker Diarization
 
@@ -140,6 +143,7 @@ Full benchmark tables and methodology: **[guides/BENCHMARKS.md](https://github.c
 
 ## Documentation and Guides
 
+- **[Interactive Colab Quickstart](https://colab.research.google.com/github/wq2012/SpectralCluster/blob/master/notebooks/spectralcluster_quickstart.ipynb)** — Zero-setup notebook covering Auto-K close-talk, far-field pure-NumPy VBx, soft vs. 100% hard constraints, enrolled speakers, overlap top-K, `N=20,000` Sparse LSC, strided streaming, and non-audio Auto-K.
 - **[Speaker Diarization Guide](https://github.com/wq2012/SpectralCluster/blob/master/guides/DIARIZATION.md)** — Close-talk, far-field (AMI SDM), duration-weighted turns, soft vs. hard constraints, and end-to-end open-source pipeline.
 - **[Streaming Multi-Stage Guide](https://github.com/wq2012/SpectralCluster/blob/master/guides/STREAMING.md)** — Bounded-memory `MultiStageClusterer`, `WeightedWard` vs. `CompleteLinkage`, and latency/memory tuning.
 - **[Algorithms & Math Reference](https://github.com/wq2012/SpectralCluster/blob/master/guides/ALGORITHMS.md)** — Affinity kernels, Laplacians, exact symmetric/connected-component eigensolvers, Auto-K criteria, discretization, and hard constraint enforcement.
