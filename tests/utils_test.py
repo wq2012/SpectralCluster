@@ -1,6 +1,7 @@
 import unittest
 
 import numpy as np
+from scipy import sparse
 from spectralcluster import utils
 
 
@@ -220,6 +221,68 @@ class TestTruncatedEigensolver(unittest.TestCase):
           max_eigenvalue=max_ev)
       self.assertEqual(k_full, k_trunc)
       self.assertAlmostEqual(g_full, g_trunc, places=8)
+
+  def test_min_max_eigenvalues_sparse_dense_and_disconnected(self):
+    self.assertEqual(0.0, utils.compute_max_eigenvalue(np.zeros((0, 0))))
+    self.assertEqual(0.0, utils.compute_min_eigenvalue(np.zeros((0, 0))))
+
+    # Small sparse (n < 8, falls back to dense eigh) and larger sparse (n >= 8).
+    for n in (5, 24):
+      rng = np.random.default_rng(n)
+      a = rng.normal(size=(n, n))
+      sym = 0.5 * (a + a.T)
+      sp_sym = sparse.csr_matrix(sym)
+      eigs = np.linalg.eigvalsh(sym)
+      self.assertAlmostEqual(
+          float(eigs[-1]), utils.compute_max_eigenvalue(sp_sym), places=6)
+      self.assertAlmostEqual(
+          float(eigs[0]), utils.compute_min_eigenvalue(sp_sym), places=6)
+      self.assertAlmostEqual(
+          float(eigs[0]), utils.compute_min_eigenvalue(sym), places=6)
+
+    # Asymmetric dense matrices.
+    asym = np.array([[1.0, 2.0], [0.5, 3.0]])
+    asym_eigs = np.linalg.eigvals(asym).real
+    self.assertAlmostEqual(
+        float(np.max(asym_eigs)), utils.compute_max_eigenvalue(asym), places=6)
+    self.assertAlmostEqual(
+        float(np.min(asym_eigs)), utils.compute_min_eigenvalue(asym), places=6)
+
+    # Large sparse symmetric (n >= 256) connected eigsh path (both descend and
+    # shifted ascend) + disconnected sparse with a singleton component (n=1).
+    n_big = 260
+    diag = np.full(n_big, 0.5)
+    off = np.full(n_big - 1, 0.25)
+    lap_sp = sparse.diags([off, diag, off], offsets=[-1, 0, 1], format="csr")
+    w_desc, v_desc = utils.compute_sorted_eigenvectors(
+        lap_sp, descend=True, max_eigenvectors=4)
+    w_asc, v_asc = utils.compute_sorted_eigenvectors(
+        lap_sp, descend=False, max_eigenvectors=4)
+    full_eigs = np.linalg.eigvalsh(lap_sp.toarray())
+    np.testing.assert_allclose(full_eigs[-4:][::-1], w_desc, atol=1e-5)
+    np.testing.assert_allclose(full_eigs[:4], w_asc, atol=1e-5)
+    self.assertEqual((n_big, 4), v_desc.shape)
+    self.assertEqual((n_big, 4), v_asc.shape)
+
+    # Disconnected sparse graph with singleton node 0 + 3-node clique.
+    block = np.array([
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.5, 0.2, 0.2],
+        [0.0, 0.2, 0.5, 0.2],
+        [0.0, 0.2, 0.2, 0.5],
+    ])
+    w_dis, _ = utils.compute_sorted_eigenvectors(
+        sparse.csr_matrix(block), descend=False, max_eigenvectors=3)
+    np.testing.assert_allclose(
+        np.linalg.eigvalsh(block)[:3], w_dis, atol=1e-8)
+
+    # Large dense symmetric compute_min_eigenvalue (n >= 400).
+    n_l = 410
+    d_l = np.eye(n_l) * 0.8 + 0.05 * np.eye(n_l, k=1) + 0.05 * np.eye(n_l, k=-1)
+    self.assertAlmostEqual(
+        float(np.linalg.eigvalsh(d_l)[0]),
+        utils.compute_min_eigenvalue(d_l),
+        places=5)
 
 
 class TestChainLabels(unittest.TestCase):

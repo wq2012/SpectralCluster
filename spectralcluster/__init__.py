@@ -14,7 +14,7 @@ from . import refinement
 from . import spectral_clusterer
 from . import utils
 
-__version__ = "0.2.24"
+__version__ = "1.0.0"
 
 AffinityType = affinity.AffinityType
 

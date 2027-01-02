@@ -134,10 +134,14 @@ class SpectralClusterer:
     """Create a configured ``SpectralClusterer`` from a named preset.
 
     Supported presets:
-      - ``"diarization"``: Adaptive GraphCut spectral clustering with AutoTune
+      - ``"diarization"``: Sparse von Mises-Fisher (exponential cosine) k-NN +
+        GraphCut Laplacian + RegularizedRatio Auto-K + ClusterQR discretization
         for offline speaker diarization (default).
-      - ``"diarization_constrained"``: Speaker-turn constrained diarization
-        using E2CP + adaptive AutoTune.
+      - ``"diarization_constrained"``: Soft-constrained diarization via sparse
+        smooth affinity integration (robust to noisy neural turn detectors).
+      - ``"diarization_hard_constrained"``: Hard-constrained diarization with
+        100% transitive Must-Link super-node contraction and 3-stage feasible
+        Cannot-Link enforcement.
       - ``"general"``: General-purpose Auto-K clustering using Zelnik-Manor &
         Perona (2004) self-tuning sparse affinity, alignment-cost K selection,
         and pivoted-QR discretization.
@@ -207,23 +211,40 @@ class SpectralClusterer:
   def _zero_hard_cannot_links(
       self,
       affinity: typing.Union[np.ndarray, sparse.spmatrix],
-      cl_adj: typing.Sequence[typing.Set[int]]) -> typing.Union[
+      cl_adj: typing.Sequence[typing.Set[int]],
+      comp_labels: typing.Optional[np.ndarray] = None) -> typing.Union[
           np.ndarray, sparse.csr_matrix]:
-    """Zero out all hard Cannot-Link edges in a dense or sparse affinity."""
+    """Zero out all hard Cannot-Link edges (including transitive ML-CL)."""
     if not any(len(nbs) > 0 for nbs in cl_adj):
       return affinity
     if sparse.issparse(affinity):
-      lil = affinity.tolil(copy=True)
-      for a, nbs in enumerate(cl_adj):
-        for b in nbs:
-          lil[a, b] = 0.0
-      out = lil.tocsr()
+      coo = affinity.tocoo()
+      if comp_labels is None:
+        keep = np.array(
+            [int(c) not in cl_adj[int(r)] for r, c in zip(coo.row, coo.col)],
+            dtype=bool)
+      else:
+        keep = np.array([
+            int(comp_labels[c]) not in cl_adj[int(comp_labels[r])]
+            for r, c in zip(coo.row, coo.col)
+        ], dtype=bool)
+      out = sparse.csr_matrix(
+          (coo.data[keep], (coo.row[keep], coo.col[keep])),
+          shape=affinity.shape)
       out.eliminate_zeros()
       return out
     out_dense = np.array(affinity, dtype=float, copy=True)
+    if comp_labels is None:
+      for a, nbs in enumerate(cl_adj):
+        for b in nbs:
+          out_dense[a, b] = 0.0
+      return out_dense
+    members = [np.flatnonzero(comp_labels == c) for c in range(len(cl_adj))]
     for a, nbs in enumerate(cl_adj):
-      for b in nbs:
-        out_dense[a, b] = 0.0
+      if nbs and members[a].size > 0:
+        for b in nbs:
+          if members[b].size > 0:
+            out_dense[np.ix_(members[a], members[b])] = 0.0
     return out_dense
 
   def _compute_eigenvectors_ncluster(
@@ -236,6 +257,7 @@ class SpectralClusterer:
       precomputed_sorted_rows: typing.Optional[np.ndarray] = None,
       constraint_options_override: typing.Optional[ConstraintOptions] = None,
       hard_cl_adj: typing.Optional[typing.Sequence[typing.Set[int]]] = None,
+      hard_comp_labels: typing.Optional[np.ndarray] = None,
       min_clusters_override: typing.Optional[int] = None) -> (
           typing.Tuple[np.ndarray, int, float]):
     """Perform eigen decomposition and estimate the number of clusters.
@@ -330,7 +352,8 @@ class SpectralClusterer:
           affinity, constraint_matrix)
 
     if hard_cl_adj:
-      affinity = self._zero_hard_cannot_links(affinity, hard_cl_adj)
+      affinity = self._zero_hard_cannot_links(
+          affinity, hard_cl_adj, comp_labels=hard_comp_labels)
 
     max_eigenvectors = None
     is_sp = sparse.issparse(affinity)
@@ -543,13 +566,45 @@ class SpectralClusterer:
       constraint_matrix: typing.Optional[np.ndarray],
       embeddings: typing.Optional[np.ndarray],
       sample_weight: typing.Optional[np.ndarray],
-      c_opts: typing.Optional[ConstraintOptions],
-      hard_cl_adj: typing.Optional[typing.Sequence[typing.Set[int]]] = None,
-      node_weights: typing.Optional[np.ndarray] = None) -> np.ndarray:
+      c_opts: typing.Optional[ConstraintOptions]) -> np.ndarray:
     """Core spectral clustering routine on an affinity matrix."""
     is_sp = sparse.issparse(affinity)
     num_embeddings = affinity.shape[0]
-    has_hard_cl = bool(hard_cl_adj and any(len(nbs) > 0 for nbs in hard_cl_adj))
+    hard_mode = bool(
+        c_opts is not None and
+        c_opts.enforce_hard_constraints and
+        constraint_matrix is not None)
+    n_comp = num_embeddings
+    comp_labels: typing.Optional[np.ndarray] = None
+    hard_cl_adj: typing.Optional[typing.List[typing.Set[int]]] = None
+    w_orig: typing.Optional[np.ndarray] = None
+    comp_weights: typing.Optional[np.ndarray] = None
+
+    if hard_mode and c_opts is not None and constraint_matrix is not None:
+      if constraint_matrix.shape != (num_embeddings, num_embeddings):
+        raise ValueError(
+            "affinity and constraint matrix must have the same shape")
+      n_comp, comp_labels, hard_cl_adj = constraint.extract_hard_constraints(
+          constraint_matrix, threshold=c_opts.hard_constraint_threshold)
+      if n_comp == 1:
+        self.labels_ = np.zeros(num_embeddings, dtype=int)
+        self.n_clusters_ = 1
+        return self.labels_
+      w_orig = (
+          np.ones(num_embeddings, dtype=np.float64)
+          if sample_weight is None
+          else np.asarray(sample_weight, dtype=np.float64).reshape(-1))
+      if w_orig.shape[0] != num_embeddings:
+        raise ValueError("sample_weight must have length equal to n_samples")
+      if np.any(w_orig < 0) or not np.all(np.isfinite(w_orig)):
+        raise ValueError(
+            "sample_weight must contain finite non-negative values")
+      comp_weights = np.bincount(
+          comp_labels, weights=w_orig, minlength=n_comp)
+
+    has_hard_ml = bool(hard_mode and n_comp < num_embeddings)
+    has_hard_cl = bool(
+        hard_cl_adj and any(len(nbs) > 0 for nbs in hard_cl_adj))
     eff_min_clusters = self.min_clusters
     if has_hard_cl:
       if self.max_clusters is not None and self.max_clusters < 2:
@@ -633,6 +688,7 @@ class SpectralClusterer:
              precomputed_sorted_rows=precomputed_sorted,
              constraint_options_override=c_opts,
              hard_cl_adj=hard_cl_adj,
+             hard_comp_labels=comp_labels,
              min_clusters_override=eff_min_clusters)
         denom = max(float(max_delta_norm), utils.EPS)
         if self.autotune.proxy == AutoTuneProxy.PercentileSqrtOverNME:
@@ -655,6 +711,7 @@ class SpectralClusterer:
            constraint_matrix,
            constraint_options_override=c_opts,
            hard_cl_adj=hard_cl_adj,
+           hard_comp_labels=comp_labels,
            min_clusters_override=eff_min_clusters)
       self.max_eigengap_ = float(max_delta_norm)
 
@@ -662,7 +719,8 @@ class SpectralClusterer:
       n_clusters = max(n_clusters, eff_min_clusters)
     if self.max_clusters is not None:
       n_clusters = min(n_clusters, self.max_clusters)
-    n_clusters = max(1, min(n_clusters, num_embeddings))
+    upper_k = n_comp if hard_mode else num_embeddings
+    n_clusters = max(1, min(n_clusters, upper_k))
 
     if n_clusters == 1 and not has_hard_cl:
       labels = np.zeros(num_embeddings, dtype=int)
@@ -670,29 +728,55 @@ class SpectralClusterer:
       self.n_clusters_ = 1
       return labels
 
-    if has_hard_cl and hard_cl_adj is not None:
+    if hard_mode and (has_hard_ml or has_hard_cl):
+      assert comp_labels is not None
+      assert w_orig is not None
+      assert comp_weights is not None
       max_k_try = (
-          min(self.max_clusters, num_embeddings)
+          min(self.max_clusters, n_comp)
           if self.max_clusters is not None
-          else num_embeddings)
+          else n_comp)
       max_k_try = min(max_k_try, eigenvectors.shape[1])
+      p_mat = (
+          sparse.csr_matrix(
+              (w_orig, (np.arange(num_embeddings), comp_labels)),
+              shape=(num_embeddings, n_comp))
+          if has_hard_ml else None)
       for k_try in range(n_clusters, max_k_try + 1):
         spec_emb = eigenvectors[:, :k_try]
         if self.row_wise_renorm:
           rows_norm = np.linalg.norm(spec_emb, axis=1, ord=2)
           spec_emb = spec_emb / np.reshape(
               np.maximum(rows_norm, utils.EPS), (num_embeddings, 1))
-        init_y = self._run_post_eigen(spec_emb, k_try)
-        cl_labels = constraint.assign_with_cannot_link(
-            spec_emb,
-            hard_cl_adj,
-            k_try,
-            init_labels=init_y,
-            node_weights=node_weights)
-        if cl_labels is not None:
-          self.labels_ = cl_labels
-          self.n_clusters_ = int(k_try)
-          return cl_labels
+        init_full = self._run_post_eigen(spec_emb, k_try)
+        if has_hard_ml and p_mat is not None:
+          u_sup = (p_mat.T @ spec_emb) / np.maximum(
+              comp_weights[:, None], utils.EPS)
+          u_norms = np.linalg.norm(u_sup, axis=1, keepdims=True)
+          u_sup = u_sup / np.maximum(u_norms, utils.EPS)
+          votes = np.zeros((n_comp, k_try), dtype=np.float64)
+          np.add.at(votes, (comp_labels, init_full), w_orig)
+          init_sup = np.argmax(votes, axis=1)
+        else:
+          u_sup = spec_emb
+          init_sup = init_full
+
+        if has_hard_cl and hard_cl_adj is not None:
+          y_sup = constraint.assign_with_cannot_link(
+              u_sup,
+              hard_cl_adj,
+              k_try,
+              init_labels=init_sup,
+              node_weights=comp_weights)
+          if y_sup is None:
+            continue
+        else:
+          y_sup = init_sup
+
+        labels = y_sup[comp_labels] if has_hard_ml else y_sup
+        self.labels_ = labels
+        self.n_clusters_ = int(np.unique(labels).size)
+        return labels
       raise ValueError(
           "Cannot satisfy hard Cannot-Link constraints with "
           "max_clusters={}.".format(self.max_clusters))
@@ -755,68 +839,6 @@ class SpectralClusterer:
       return self.labels_
 
     c_opts = self._resolve_constraint_options(constraint_matrix)
-    if (c_opts is not None and
-        c_opts.enforce_hard_constraints and
-        constraint_matrix is not None):
-      if constraint_matrix.shape != (num_embeddings, num_embeddings):
-        raise ValueError(
-            "affinity and constraint matrix must have the same shape")
-      n_comp, comp_labels, cl_adj = constraint.extract_hard_constraints(
-          constraint_matrix, threshold=c_opts.hard_constraint_threshold)
-      if n_comp == 1:
-        self.labels_ = np.zeros(num_embeddings, dtype=int)
-        self.n_clusters_ = 1
-        return self.labels_
-      w_orig = (
-          np.ones(num_embeddings, dtype=np.float64)
-          if sample_weight is None
-          else np.asarray(sample_weight, dtype=np.float64).reshape(-1))
-      if w_orig.shape[0] != num_embeddings:
-        raise ValueError("sample_weight must have length equal to n_samples")
-      if np.any(w_orig < 0) or not np.all(np.isfinite(w_orig)):
-        raise ValueError(
-            "sample_weight must contain finite non-negative values")
-
-      if n_comp < num_embeddings:
-        p_mat = sparse.csr_matrix(
-            (np.ones(num_embeddings, dtype=np.float64),
-             (np.arange(num_embeddings), comp_labels)),
-            shape=(num_embeddings, n_comp))
-        w_sup = np.bincount(comp_labels, weights=w_orig, minlength=n_comp)
-        if sample_weight is not None:
-          affinity = self._apply_sample_weight(affinity, w_orig)
-        if sparse.issparse(affinity):
-          aff_sup = (p_mat.T @ affinity.tocsr() @ p_mat).tocsr()
-          aff_sup.setdiag(0.0)
-          aff_sup.eliminate_zeros()
-        else:
-          aff_sup = p_mat.T @ affinity @ p_mat
-          if self.refinement_options.refinement_sequence:
-            sizes = np.bincount(
-                comp_labels, minlength=n_comp).astype(np.float64)
-            aff_sup = aff_sup / np.maximum(
-                sizes[:, None] * sizes[None, :], 1.0)
-            np.fill_diagonal(aff_sup, 1.0)
-          else:
-            np.fill_diagonal(aff_sup, 0.0)
-        c_sup = constraint.contract_constraint_matrix(
-            constraint_matrix, comp_labels, n_comp, cl_adj,
-            hard_threshold=c_opts.hard_constraint_threshold)
-        emb_sup = (
-            utils.get_cluster_centroids(embeddings, comp_labels, weights=w_orig)
-            if embeddings is not None else None)
-        sup_labels = self._predict_affinity_core(
-            aff_sup, c_sup, emb_sup, None, c_opts,
-            hard_cl_adj=cl_adj, node_weights=w_sup)
-        labels = sup_labels[comp_labels]
-        self.labels_ = labels
-        self.n_clusters_ = int(np.unique(labels).size)
-        return labels
-
-      return self._predict_affinity_core(
-          affinity, constraint_matrix, embeddings, sample_weight, c_opts,
-          hard_cl_adj=cl_adj, node_weights=w_orig)
-
     return self._predict_affinity_core(
         affinity, constraint_matrix, embeddings, sample_weight, c_opts)
 
@@ -888,53 +910,6 @@ class SpectralClusterer:
             "max_spectral_size should be a relatively big number")
       return self._reduce_size_and_predict(
           embeddings, sample_weight=sample_weight)
-
-    # In hard-constrained mode with Must-Link pairs, contract L2-normalized
-    # embeddings BEFORE computing the affinity graph so each super-node gets
-    # denoised embeddings and its full k-NN neighborhood without isolated nodes.
-    if hard_mode and c_opts is not None and constraint_matrix is not None:
-      if constraint_matrix.shape != (num_embeddings, num_embeddings):
-        raise ValueError(
-            "affinity and constraint matrix must have the same shape")
-      n_comp, comp_labels, cl_adj = constraint.extract_hard_constraints(
-          constraint_matrix, threshold=c_opts.hard_constraint_threshold)
-      if n_comp == 1:
-        self.labels_ = np.zeros(num_embeddings, dtype=int)
-        self.n_clusters_ = 1
-        return self.labels_
-      w_orig = (
-          np.ones(num_embeddings, dtype=np.float64)
-          if sample_weight is None
-          else np.asarray(sample_weight, dtype=np.float64).reshape(-1))
-      if w_orig.shape[0] != num_embeddings:
-        raise ValueError("sample_weight must have length equal to n_samples")
-      if np.any(w_orig < 0) or not np.all(np.isfinite(w_orig)):
-        raise ValueError(
-            "sample_weight must contain finite non-negative values")
-      if n_comp < num_embeddings:
-        norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
-        unit_emb = embeddings / np.maximum(norms, utils.EPS)
-        x_sup = utils.get_cluster_centroids(
-            unit_emb, comp_labels, weights=w_orig)
-        w_sup = np.bincount(comp_labels, weights=w_orig, minlength=n_comp)
-        aff_sup = self.affinity_function(x_sup)
-        c_sup = constraint.contract_constraint_matrix(
-            constraint_matrix, comp_labels, n_comp, cl_adj,
-            hard_threshold=c_opts.hard_constraint_threshold)
-        # Apply gentle sqrt(w_sup) weighting when original weights were given
-        # or super-nodes have varying sizes.
-        sw_eff = np.sqrt(w_sup) if sample_weight is not None else None
-        sup_labels = self._predict_affinity_core(
-            aff_sup, c_sup, x_sup, sw_eff, c_opts,
-            hard_cl_adj=cl_adj, node_weights=w_sup)
-        labels = sup_labels[comp_labels]
-        self.labels_ = labels
-        self.n_clusters_ = int(np.unique(labels).size)
-        return labels
-      affinity = self.affinity_function(embeddings)
-      return self._predict_affinity_core(
-          affinity, constraint_matrix, embeddings, sample_weight, c_opts,
-          hard_cl_adj=cl_adj, node_weights=w_orig)
 
     # Compute affinity matrix.
     affinity = self.affinity_function(embeddings)

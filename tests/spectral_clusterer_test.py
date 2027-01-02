@@ -571,7 +571,8 @@ class TestSpectralClusterer(unittest.TestCase):
     with self.assertRaises(ValueError):
       bad_size_clusterer.predict(matrix)
     with self.assertRaises(RuntimeError):
-      bad_size_clusterer.predict(matrix, constraint_matrix=np.eye(6))
+      with self.assertWarns(UserWarning):
+        bad_size_clusterer.predict(matrix, constraint_matrix=np.eye(6))
 
     no_thresh_clusterer = spectral_clusterer.SpectralClusterer(
         autotune=auto_tune,
