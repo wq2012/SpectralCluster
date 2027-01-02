@@ -449,6 +449,47 @@ class TestMultiStageClusterer(unittest.TestCase):
       ms._append_cache(np.ones(4))
     self.assertEqual(ms.U2 + 2, ms._cache_len)
 
+  def test_recluster_every_stride_and_flush_parity(self):
+    rng = np.random.default_rng(19)
+    centers = np.eye(3, 12)
+    stream = np.vstack([
+        centers[0] + 0.06 * rng.normal(size=(35, 12)),
+        centers[1] + 0.06 * rng.normal(size=(35, 12)),
+        centers[2] + 0.06 * rng.normal(size=(35, 12)),
+        centers[0] + 0.06 * rng.normal(size=(20, 12)),
+    ])
+    stream /= np.linalg.norm(stream, axis=1, keepdims=True)
+
+    ms_s1 = multi_stage_clusterer.MultiStageClusterer.from_preset(
+        "diarization", L=16, U1=40, U2=60, recluster_every=1)
+    ms_s5 = multi_stage_clusterer.MultiStageClusterer.from_preset(
+        "diarization", L=16, U1=40, U2=60, recluster_every=5)
+
+    y_s1 = utils.enforce_ordered_labels(
+        ms_s1.streaming_predict_sequence(stream))
+    y_s5 = utils.enforce_ordered_labels(
+        ms_s5.streaming_predict_sequence(stream))
+    # Final flushed sequence matches stride=1 exactly and recovers all 3 spks.
+    np.testing.assert_equal(y_s1, y_s5)
+    expected = np.array([0] * 35 + [1] * 35 + [2] * 35 + [0] * 20)
+    np.testing.assert_equal(expected, y_s5)
+
+    # Manual step-by-step + explicit flush() + empty flush().
+    ms_s5.reset()
+    self.assertEqual((0,), ms_s5.flush().shape)
+    for i in range(stream.shape[0]):
+      cur = ms_s5.streaming_predict(stream[i])
+      self.assertEqual((i + 1,), cur.shape)
+    flushed = utils.enforce_ordered_labels(ms_s5.flush())
+    np.testing.assert_equal(expected, flushed)
+    # Second flush is an idempotent no-op.
+    np.testing.assert_equal(
+        ms_s5.previous_output, ms_s5.flush())
+
+    with self.assertRaises(ValueError):
+      multi_stage_clusterer.MultiStageClusterer.from_preset(
+          "diarization", recluster_every=0)
+
 
 if __name__ == "__main__":
   unittest.main()

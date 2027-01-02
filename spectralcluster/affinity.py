@@ -16,6 +16,59 @@ import typing
 
 EPS = utils.EPS
 
+# Optional pluggable ANN backend callable:
+#   neighbors_fn(embeddings, n_neighbors) -> (distances, indices)
+# matching sklearn.neighbors.NearestNeighbors.kneighbors / faiss.Index.search.
+NeighborsFn = typing.Callable[
+    [np.ndarray, int], typing.Tuple[np.ndarray, np.ndarray]]
+
+
+def _query_custom_neighbors(
+    neighbors_fn: NeighborsFn,
+    embeddings: np.ndarray,
+    n_neighbors: int) -> typing.Tuple[np.ndarray, np.ndarray]:
+  """Invoke a custom ANN neighbors_fn and normalize output shapes/self-loops.
+
+  Returns ``(dists, indices)`` of shape ``(n, k_out)`` excluding self-loops
+  where ``k_out <= min(n_neighbors, n - 1)`` and rows are sorted by ascending
+  non-negative distance.
+  """
+  n = embeddings.shape[0]
+  k_target = min(n_neighbors, n - 1)
+  k_req = min(n_neighbors + 1, n)
+  raw_dists, raw_indices = neighbors_fn(embeddings, k_req)
+  dists = np.asarray(raw_dists, dtype=np.float64)
+  indices = np.asarray(raw_indices, dtype=np.intp)
+  if dists.ndim != 2 or indices.ndim != 2 or dists.shape != indices.shape:
+    raise ValueError(
+        "neighbors_fn must return two 2D arrays (distances, indices) of equal "
+        "shape")
+  if dists.shape[0] != n or dists.shape[1] < 1:
+    raise ValueError(
+        "neighbors_fn output shape must be (n_samples, k) with k >= 1")
+  dists = np.maximum(dists, 0.0)
+  order = np.argsort(dists, axis=1)
+  dists = np.take_along_axis(dists, order, axis=1)
+  indices = np.take_along_axis(indices, order, axis=1)
+
+  # Drop self-loops cleanly whether or not the ANN backend returned self.
+  row_ids = np.arange(n, dtype=np.intp)[:, None]
+  is_self = indices == row_ids
+  if np.all(is_self[:, 0]) and indices.shape[1] > 1:
+    dists = dists[:, 1:]
+    indices = indices[:, 1:]
+  elif np.any(is_self):
+    # Push self-loops to the end of each row so slicing [:k_out] drops them.
+    masked = np.where(is_self, np.inf, dists)
+    ord2 = np.argsort(masked, axis=1)
+    dists = np.take_along_axis(dists, ord2, axis=1)
+    indices = np.take_along_axis(indices, ord2, axis=1)
+    max_non_self = int(np.min(np.sum(~is_self, axis=1)))
+    k_target = min(k_target, max(1, max_non_self))
+
+  k_out = min(k_target, dists.shape[1])
+  return dists[:, :k_out], indices[:, :k_out]
+
 
 class AffinityType(enum.Enum):
   """Built-in affinity kernel types."""
@@ -97,7 +150,9 @@ def compute_self_tuning_affinity(
     local_scale_k: int = 7,
     metric: str = "euclidean",
     sparse_output: bool = False,
-    mutual: bool = False) -> typing.Union[np.ndarray, sparse.csr_matrix]:
+    mutual: bool = False,
+    neighbors_fn: typing.Optional[NeighborsFn] = None) -> typing.Union[
+        np.ndarray, sparse.csr_matrix]:
   """Compute Zelnik-Manor & Perona (2004) self-tuning local-scaling affinity.
 
   For each point ``i``, sets local scale ``sigma_i = d(x_i, x_{i}^{(k)})``
@@ -117,6 +172,9 @@ def compute_self_tuning_affinity(
       ndarray (recommended for large N)
     mutual: if True, keep only mutual k-NN edges (geometric mean); otherwise
       symmetrize with 0.5 * (W + W^T)
+    neighbors_fn: optional pluggable ANN callable
+      ``(embeddings, k) -> (distances, indices)`` (e.g. wrapping ``faiss``,
+      ``hnswlib``, or ``pynndescent``) replacing exact sklearn NearestNeighbors
 
   Returns:
     symmetric affinity matrix of shape (n_samples, n_samples)
@@ -131,22 +189,32 @@ def compute_self_tuning_affinity(
   if local_scale_k < 1:
     raise ValueError("local_scale_k must be >= 1")
 
-  k = min(n_neighbors + 1, n)
-  nn = neighbors.NearestNeighbors(n_neighbors=k, metric=metric)
-  nn.fit(embeddings)
-  dists, indices = nn.kneighbors(embeddings)
-  # Ensure non-negative distances (floating-point rounding in cosine metric).
-  dists = np.maximum(dists, 0.0)
-  lk = min(local_scale_k, k - 1)
-  sigma = dists[:, lk].copy()
+  if neighbors_fn is not None:
+    nb_dists, nb_indices = _query_custom_neighbors(
+        neighbors_fn, embeddings, n_neighbors)
+    k_eff = nb_dists.shape[1]
+    lk = min(local_scale_k - 1, k_eff - 1)
+    sigma = nb_dists[:, lk].copy()
+  else:
+    k = min(n_neighbors + 1, n)
+    nn = neighbors.NearestNeighbors(n_neighbors=k, metric=metric)
+    nn.fit(embeddings)
+    dists, indices = nn.kneighbors(embeddings)
+    # Ensure non-negative distances (floating-point rounding in cosine metric).
+    dists = np.maximum(dists, 0.0)
+    nb_dists = dists[:, 1:]
+    nb_indices = indices[:, 1:]
+    k_eff = k - 1
+    lk = min(local_scale_k - 1, k_eff - 1)
+    sigma = nb_dists[:, lk].copy()
   # Guard against duplicate points where local k-th neighbor distance is 0.
   pos = sigma[sigma > EPS]
   fallback_sigma = float(np.median(pos)) if pos.size > 0 else 1.0
   sigma = np.where(sigma > EPS, sigma, fallback_sigma)
 
-  rows = np.repeat(np.arange(n), k - 1)
-  cols = indices[:, 1:].ravel()
-  edge_dists = dists[:, 1:].ravel()
+  rows = np.repeat(np.arange(n), k_eff)
+  cols = nb_indices.ravel()
+  edge_dists = nb_dists.ravel()
   denom = np.maximum(sigma[rows] * sigma[cols], EPS * EPS)
   weights = np.exp(-(edge_dists * edge_dists) / denom)
   graph = sparse.csr_matrix((weights, (rows, cols)), shape=(n, n))
@@ -164,7 +232,9 @@ def compute_knn_affinity(
     n_neighbors: int = 15,
     mutual: bool = False,
     metric: str = "cosine",
-    sparse_output: bool = False) -> typing.Union[np.ndarray, sparse.csr_matrix]:
+    sparse_output: bool = False,
+    neighbors_fn: typing.Optional[NeighborsFn] = None) -> typing.Union[
+        np.ndarray, sparse.csr_matrix]:
   """Compute a symmetric or mutual k-nearest neighbors affinity graph.
 
   Args:
@@ -173,6 +243,8 @@ def compute_knn_affinity(
     mutual: if True, keep only mutual edges; otherwise symmetrize with average
     metric: distance metric ("cosine", "euclidean", etc.)
     sparse_output: if True, return a scipy.sparse.csr_matrix
+    neighbors_fn: optional pluggable ANN callable
+      ``(embeddings, k) -> (distances, indices)``
 
   Returns:
     symmetric affinity matrix of shape (n_samples, n_samples)
@@ -184,19 +256,27 @@ def compute_knn_affinity(
     return sparse.eye(1, format="csr") if sparse_output else np.ones((1, 1))
   if n_neighbors < 1:
     raise ValueError("n_neighbors must be >= 1")
-  k = min(n_neighbors + 1, n)
-  nn = neighbors.NearestNeighbors(n_neighbors=k, metric=metric)
-  nn.fit(embeddings)
-  dists, indices = nn.kneighbors(embeddings)
-  dists = np.maximum(dists, 0.0)
-  rows = np.repeat(np.arange(n), k - 1)
-  cols = indices[:, 1:].ravel()
-  if metric == "cosine":
-    weights = np.clip(1.0 - dists[:, 1:].ravel() / 2.0, 0.0, 1.0)
+  if neighbors_fn is not None:
+    nb_dists, nb_indices = _query_custom_neighbors(
+        neighbors_fn, embeddings, n_neighbors)
+    k_eff = nb_dists.shape[1]
   else:
-    med = float(np.median(dists[:, 1:]))
+    k = min(n_neighbors + 1, n)
+    nn = neighbors.NearestNeighbors(n_neighbors=k, metric=metric)
+    nn.fit(embeddings)
+    dists, indices = nn.kneighbors(embeddings)
+    dists = np.maximum(dists, 0.0)
+    nb_dists = dists[:, 1:]
+    nb_indices = indices[:, 1:]
+    k_eff = k - 1
+  rows = np.repeat(np.arange(n), k_eff)
+  cols = nb_indices.ravel()
+  if metric == "cosine":
+    weights = np.clip(1.0 - nb_dists.ravel() / 2.0, 0.0, 1.0)
+  else:
+    med = float(np.median(nb_dists))
     scale = max(med, EPS)
-    weights = np.exp(-(dists[:, 1:].ravel() ** 2) / (2.0 * scale * scale))
+    weights = np.exp(-(nb_dists.ravel() ** 2) / (2.0 * scale * scale))
   graph = sparse.csr_matrix((weights, (rows, cols)), shape=(n, n))
   if mutual:
     graph = graph.multiply(graph.T).sqrt()
@@ -214,7 +294,9 @@ def compute_vmf_affinity(
     adaptive_neighbors: bool = True,
     min_neighbors: int = 6,
     mutual: bool = False,
-    sparse_output: bool = True) -> typing.Union[np.ndarray, sparse.csr_matrix]:
+    sparse_output: bool = True,
+    neighbors_fn: typing.Optional[NeighborsFn] = None) -> typing.Union[
+        np.ndarray, sparse.csr_matrix]:
   """Compute spherical von Mises-Fisher (exponential cosine) k-NN affinity.
 
   Connects each L2-normalized embedding to its nearest cosine neighbors with
@@ -232,6 +314,10 @@ def compute_vmf_affinity(
     mutual: if True, keep only mutual k-NN edges (geometric mean); otherwise
       symmetrize with 0.5 * (W + W^T)
     sparse_output: if True, return a scipy.sparse.csr_matrix (default True)
+    neighbors_fn: optional pluggable ANN callable
+      ``(unit_embeddings, k) -> (cosine_distances, indices)`` where
+      ``cosine_distances = 1 - cos(x_i, x_j)`` (e.g. wrapping ``faiss`` or
+      ``hnswlib`` for O(N log N) graph construction)
 
   Returns:
     symmetric affinity matrix of shape (n_samples, n_samples)
@@ -258,27 +344,35 @@ def compute_vmf_affinity(
     k_eff = n_neighbors
   k_eff = min(k_eff, n - 1)
 
-  # Chunked BLAS cosine similarity + argpartition avoids sklearn NN overhead
-  # (5-6x faster on large N) while keeping peak memory O(chunk * N).
-  mat = normed.astype(np.float32, copy=False) if n > 512 else normed
-  chunk_size = 512
-  cols_list = []
-  weights_list = []
   inv_temp = 1.0 / float(temperature)
-  for start in range(0, n, chunk_size):
-    end = min(start + chunk_size, n)
-    b = end - start
-    block = np.matmul(mat[start:end], mat.T)
-    block[np.arange(b), np.arange(start, end)] = -np.inf
-    top_idx = np.argpartition(block, kth=n - k_eff, axis=1)[:, -k_eff:]
-    top_sim = block[np.arange(b)[:, None], top_idx].astype(np.float64)
-    dists = np.maximum(1.0 - top_sim, 0.0)
-    cols_list.append(top_idx.ravel())
-    weights_list.append(np.exp(-dists.ravel() * inv_temp))
+  if neighbors_fn is not None:
+    nb_dists, nb_indices = _query_custom_neighbors(
+        neighbors_fn, normed, k_eff)
+    k_used = nb_dists.shape[1]
+    rows = np.repeat(np.arange(n), k_used)
+    cols = nb_indices.ravel()
+    weights = np.exp(-nb_dists.ravel() * inv_temp)
+  else:
+    # Chunked BLAS cosine similarity + argpartition avoids sklearn NN overhead
+    # (5-6x faster on large N) while keeping peak memory O(chunk * N).
+    mat = normed.astype(np.float32, copy=False) if n > 512 else normed
+    chunk_size = 512
+    cols_list = []
+    weights_list = []
+    for start in range(0, n, chunk_size):
+      end = min(start + chunk_size, n)
+      b = end - start
+      block = np.matmul(mat[start:end], mat.T)
+      block[np.arange(b), np.arange(start, end)] = -np.inf
+      top_idx = np.argpartition(block, kth=n - k_eff, axis=1)[:, -k_eff:]
+      top_sim = block[np.arange(b)[:, None], top_idx].astype(np.float64)
+      dists = np.maximum(1.0 - top_sim, 0.0)
+      cols_list.append(top_idx.ravel())
+      weights_list.append(np.exp(-dists.ravel() * inv_temp))
 
-  rows = np.repeat(np.arange(n), k_eff)
-  cols = np.concatenate(cols_list)
-  weights = np.concatenate(weights_list)
+    rows = np.repeat(np.arange(n), k_eff)
+    cols = np.concatenate(cols_list)
+    weights = np.concatenate(weights_list)
   graph = sparse.csr_matrix((weights, (rows, cols)), shape=(n, n))
   if mutual:
     graph = graph.multiply(graph.T).sqrt()
