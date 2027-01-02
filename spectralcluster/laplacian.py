@@ -2,6 +2,8 @@
 
 import enum
 import numpy as np
+from scipy import sparse
+import typing
 
 EPS = 1e-10
 
@@ -21,10 +23,11 @@ class LaplacianType(enum.Enum):
   GraphCut = enum.auto()
 
 
-def compute_laplacian(affinity: np.ndarray,
-                      laplacian_type: LaplacianType = LaplacianType.GraphCut,
-                      eps: float = EPS) -> np.ndarray:
-  """Compute the Laplacian matrix.
+def compute_laplacian(
+    affinity: typing.Union[np.ndarray, sparse.spmatrix],
+    laplacian_type: LaplacianType = LaplacianType.GraphCut,
+    eps: float = EPS) -> typing.Union[np.ndarray, sparse.csr_matrix]:
+  """Compute the Laplacian matrix (supports both dense ndarray and sparse).
 
   Args:
     affinity: the affinity matrix of input data
@@ -42,6 +45,21 @@ def compute_laplacian(affinity: np.ndarray,
     raise TypeError("laplacian_type must be a LaplacianType")
   if laplacian_type == LaplacianType.Affinity:
     return affinity
+
+  if sparse.issparse(affinity):
+    aff_csr = affinity.tocsr()
+    degree = np.asarray(aff_csr.sum(axis=1)).ravel()
+    lap_sp = sparse.diags(degree, format="csr") - aff_csr
+    if laplacian_type == LaplacianType.Unnormalized:
+      return lap_sp.tocsr()
+    elif laplacian_type == LaplacianType.RandomWalk:
+      degree_norm = sparse.diags(1.0 / (degree + eps), format="csr")
+      return (degree_norm @ lap_sp).tocsr()
+    elif laplacian_type == LaplacianType.GraphCut:
+      degree_norm = sparse.diags(1.0 / (np.sqrt(degree) + eps), format="csr")
+      return (degree_norm @ lap_sp @ degree_norm).tocsr()
+    else:
+      raise ValueError("Unsupported laplacian_type.")
 
   # Build D - W in one output buffer. Use the sum dtype so that small
   # integers are promoted just as they would be with np.diag(degree) - W.

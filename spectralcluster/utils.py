@@ -14,13 +14,18 @@ _SPARSE_DENSITY_THRESHOLD = 0.30
 
 
 class EigenGapType(enum.Enum):
-  """Different types of the eigengap computation."""
+  """Different types of the eigengap / cluster-count estimation."""
   # Eigengap is the ratio of two eigenvalues
   Ratio = enum.auto()
 
   # Eigengap is the subtraction of two eigenvalues, and it is normalized
   # by the maximum eigenvalue
   NormalizedDiff = enum.auto()
+
+  # Eigenvector alignment cost (Zelnik-Manor & Perona, NeurIPS 2004).
+  # Picks the largest K whose rotated eigenvector alignment cost is within
+  # tolerance of the global minimum.
+  AlignmentCost = enum.auto()
 
 
 def compute_affinity_matrix(embeddings: np.ndarray) -> np.ndarray:
@@ -47,11 +52,12 @@ def compute_affinity_matrix(embeddings: np.ndarray) -> np.ndarray:
   return affinity
 
 
-def compute_max_eigenvalue(input_matrix: np.ndarray) -> float:
+def compute_max_eigenvalue(
+    input_matrix: typing.Union[np.ndarray, sparse.spmatrix]) -> float:
   """Compute the largest real eigenvalue of a square matrix.
 
-  Uses Lanczos (eigsh) for large symmetric matrices and falls back to
-  scipy.linalg.eigh / np.linalg.eig when needed.
+  Uses Lanczos (eigsh) for large symmetric or sparse matrices and falls back
+  to scipy.linalg.eigh / np.linalg.eig when needed.
 
   Args:
     input_matrix: 2D square matrix of shape (M, M)
@@ -62,6 +68,23 @@ def compute_max_eigenvalue(input_matrix: np.ndarray) -> float:
   n = input_matrix.shape[0]
   if n == 0:
     return 0.0
+  if sparse.issparse(input_matrix):
+    mat = input_matrix.tocsr()
+    if n >= 8:
+      try:
+        v0 = np.ones(n, dtype=np.float64)
+        vals = sparse_linalg.eigsh(
+            mat, k=1, which="LA", return_eigenvectors=False, v0=v0)
+        return float(vals[0])
+      except (sparse_linalg.ArpackError, ValueError, RuntimeError):
+        pass
+    dense = mat.toarray()
+    vals = linalg.eigh(
+        dense,
+        subset_by_index=[n - 1, n - 1],
+        eigvals_only=True,
+        driver="evr")
+    return float(vals[0])
   if (np.isrealobj(input_matrix) and
       np.all(np.isfinite(input_matrix)) and
       np.allclose(input_matrix, input_matrix.T)):
@@ -86,6 +109,34 @@ def compute_max_eigenvalue(input_matrix: np.ndarray) -> float:
     return float(vals[0])
   vals = np.linalg.eigvals(input_matrix).real
   return float(np.max(vals))
+
+
+def _sparse_symmetric_eigh(
+    input_matrix: sparse.spmatrix,
+    k: int,
+    descend: bool) -> typing.Tuple[np.ndarray, np.ndarray]:
+  """Compute top-k or bottom-k eigenpairs of a real symmetric sparse matrix."""
+  n = input_matrix.shape[0]
+  mat = input_matrix.tocsr().astype(np.float64)
+  if n >= 64 and k < n - 2:
+    try:
+      v0 = np.ones(n, dtype=np.float64)
+      if descend:
+        vals, vecs = sparse_linalg.eigsh(mat, k=k, which="LA", v0=v0)
+        return vals, vecs
+      row_abs_sum = np.asarray(np.abs(mat).sum(axis=1)).ravel()
+      shift = float(np.max(row_abs_sum)) + 1.0
+      shifted = sparse.eye(n, format="csr", dtype=np.float64) * shift - mat
+      vals_s, vecs = sparse_linalg.eigsh(shifted, k=k, which="LA", v0=v0)
+      return shift - vals_s, vecs
+    except (sparse_linalg.ArpackError, ValueError, RuntimeError):
+      pass
+  dense = mat.toarray()
+  dense = 0.5 * (dense + dense.T)
+  if k < n:
+    subset = [n - k, n - 1] if descend else [0, k - 1]
+    return linalg.eigh(dense, subset_by_index=subset, driver="evr")
+  return np.linalg.eigh(dense)
 
 
 def _truncated_symmetric_eigh(
@@ -125,7 +176,7 @@ def _truncated_symmetric_eigh(
 
 
 def compute_sorted_eigenvectors(
-    input_matrix: np.ndarray,
+    input_matrix: typing.Union[np.ndarray, sparse.spmatrix],
     descend: bool = True,
     max_eigenvectors: typing.Optional[int] = None) -> (
         typing.Tuple[np.ndarray, np.ndarray]):
@@ -133,10 +184,11 @@ def compute_sorted_eigenvectors(
 
   Args:
     input_matrix: the matrix to perform eigen analysis with shape (M, M)
+      (numpy ndarray or scipy sparse matrix)
     descend: sort eigenvalues in a descending order. Default is True
     max_eigenvectors: optional upper bound on the number of eigenpairs to
-      compute. When set on large symmetric matrices, uses a truncated solver
-      for significant speedups while preserving mathematical equivalence
+      compute. When set on large symmetric or sparse matrices, uses a truncated
+      solver for significant speedups while preserving mathematical equivalence
 
   Returns:
     w: sorted eigenvalues of shape (K,) where K <= M
@@ -144,36 +196,42 @@ def compute_sorted_eigenvectors(
        ith eigenvalue
 
   Raises:
-    TypeError: if input_matrix is not a numpy array
+    TypeError: if input_matrix is not a numpy array or sparse matrix
     ValueError: if input_matrix is not a 2D square matrix
   """
-  if not isinstance(input_matrix, np.ndarray):
-    raise TypeError("input_matrix must be a numpy array")
+  is_sp = sparse.issparse(input_matrix)
+  if not isinstance(input_matrix, np.ndarray) and not is_sp:
+    raise TypeError("input_matrix must be a numpy array or sparse matrix")
   if len(input_matrix.shape) != 2:
     raise ValueError("input_matrix must be 2-dimensional")
   if input_matrix.shape[0] != input_matrix.shape[1]:
     raise ValueError("input_matrix must be a square matrix")
 
   n = input_matrix.shape[0]
-  use_truncated = (
-      max_eigenvectors is not None and
-      0 < max_eigenvectors < n and
-      n >= _TRUNCATED_MIN_N and
-      max_eigenvectors <= n // 3)
-
-  # Eigen decomposition: use eigh/eigsh if real and symmetric, otherwise eig.
-  if (np.isrealobj(input_matrix) and
-      np.all(np.isfinite(input_matrix)) and
-      np.allclose(input_matrix, input_matrix.T)):
-    if use_truncated:
-      eigenvalues, eigenvectors = _truncated_symmetric_eigh(
-          input_matrix, int(max_eigenvectors), descend)
-    else:
-      eigenvalues, eigenvectors = np.linalg.eigh(input_matrix)
+  if is_sp:
+    k = n if max_eigenvectors is None else min(int(max_eigenvectors), n)
+    eigenvalues, eigenvectors = _sparse_symmetric_eigh(
+        input_matrix, k, descend)
   else:
-    eigenvalues, eigenvectors = np.linalg.eig(input_matrix)
-    eigenvalues = eigenvalues.real
-    eigenvectors = eigenvectors.real
+    use_truncated = (
+        max_eigenvectors is not None and
+        0 < max_eigenvectors < n and
+        n >= _TRUNCATED_MIN_N and
+        max_eigenvectors <= n // 3)
+
+    # Eigen decomposition: use eigh/eigsh if real and symmetric, otherwise eig.
+    if (np.isrealobj(input_matrix) and
+        np.all(np.isfinite(input_matrix)) and
+        np.allclose(input_matrix, input_matrix.T)):
+      if use_truncated:
+        eigenvalues, eigenvectors = _truncated_symmetric_eigh(
+            input_matrix, int(max_eigenvectors), descend)
+      else:
+        eigenvalues, eigenvectors = np.linalg.eigh(input_matrix)
+    else:
+      eigenvalues, eigenvectors = np.linalg.eig(input_matrix)
+      eigenvalues = eigenvalues.real
+      eigenvectors = eigenvectors.real
   if descend:
     # Sort from largest to smallest.
     index_array = np.argsort(-eigenvalues)
