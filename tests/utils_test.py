@@ -327,6 +327,49 @@ class TestRepeatedEigenvalues(unittest.TestCase):
                   laplacian, descend=False, max_eigenvectors=n_clusters + 2)
               np.testing.assert_allclose(w, 1.0 - expected, atol=1e-6)
 
+  def test_identical_ring_blocks_and_edge_cases(self):
+    """Verify fresh orthogonal probes catch multiplicities on identical blocks.
+    """
+    n_clusters, per_c = 12, 40
+    ring = np.zeros((per_c, per_c), dtype=np.float64)
+    for i in range(per_c):
+      ring[i, i] = 1.0
+      for d in (1, 2):
+        ring[i, (i + d) % per_c] = 1.0
+        ring[i, (i - d) % per_c] = 1.0
+    aff = sparse.block_diag(
+        [sparse.csr_matrix(ring) for _ in range(n_clusters)],
+        format="csr").toarray()
+    aff = np.where(aff > 0.0, aff, 1e-12)
+    scale = 1.0 / np.sqrt(aff.sum(axis=1))
+    sim = scale[:, None] * aff * scale[None, :]
+    expected = np.linalg.eigvalsh(sim)[::-1][:16]
+
+    for matrix in (sim, sparse.csr_matrix(sim)):
+      w, v = utils.compute_sorted_eigenvectors(matrix, max_eigenvectors=16)
+      np.testing.assert_allclose(w, expected, atol=1e-6)
+      np.testing.assert_allclose(v.T @ v, np.eye(16), atol=1e-6)
+      np.testing.assert_allclose(sim @ v, v * w, atol=1e-5)
+
+    # Edge cases: multiplicity > k, k=1, identity, negative-definite, zero mat.
+    many_blocks = self._normalized_similarity(500, 25, 1e-12, seed=0)
+    w_many, v_many = utils.compute_sorted_eigenvectors(
+        many_blocks, max_eigenvectors=16)
+    np.testing.assert_allclose(w_many, np.ones(16), atol=1e-6)
+    np.testing.assert_allclose(v_many.T @ v_many, np.eye(16), atol=1e-6)
+
+    w_one, v_one = utils.compute_sorted_eigenvectors(
+        many_blocks, max_eigenvectors=1)
+    np.testing.assert_allclose(w_one, np.array([1.0]), atol=1e-6)
+    self.assertEqual(v_one.shape, (500, 1))
+
+    for special in (np.eye(400), -np.eye(400), np.zeros((400, 400))):
+      w_sp, v_sp = utils.compute_sorted_eigenvectors(
+          special, max_eigenvectors=6)
+      exp_sp = np.linalg.eigvalsh(special)[::-1][:6]
+      np.testing.assert_allclose(w_sp, exp_sp, atol=1e-6)
+      np.testing.assert_allclose(v_sp.T @ v_sp, np.eye(6), atol=1e-6)
+
 
 class TestChainLabels(unittest.TestCase):
   """Tests for the chain_labels function."""
