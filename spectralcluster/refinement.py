@@ -37,6 +37,12 @@ class SymmetrizeType(enum.Enum):
   # We use 1/2(A + A^T)
   Average = enum.auto()
 
+  # Mutual symmetrization: min(A, A^T)
+  Min = enum.auto()
+
+  # Geometric mutual symmetrization: sqrt(max(A * A^T, 0))
+  Product = enum.auto()
+
 
 class AffinityRefinementOperation(metaclass=abc.ABCMeta):
   """Refinement of the affinity matrix."""
@@ -253,6 +259,10 @@ class Symmetrize(AffinityRefinementOperation):
       return np.maximum(affinity, np.transpose(affinity))
     elif self.symmetrize_type == SymmetrizeType.Average:
       return 0.5 * (affinity + np.transpose(affinity))
+    elif self.symmetrize_type == SymmetrizeType.Min:
+      return np.minimum(affinity, np.transpose(affinity))
+    elif self.symmetrize_type == SymmetrizeType.Product:
+      return np.sqrt(np.maximum(affinity * np.transpose(affinity), 0.0))
     else:
       raise ValueError("Unsupported symmetrize_type.")
 

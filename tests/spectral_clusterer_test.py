@@ -861,6 +861,95 @@ class TestSpectralClusterer(unittest.TestCase):
     labels = utils.enforce_ordered_labels(clusterer.predict(x))
     np.testing.assert_equal(y, labels)
 
+  def test_sklearn_compatibility_fitted_attrs_and_clone(self):
+    from sklearn.base import clone
+    rng = np.random.default_rng(3)
+    x = np.vstack([
+        np.array([1.0, 0.0]) + 0.05 * rng.normal(size=(15, 2)),
+        np.array([0.0, 1.0]) + 0.05 * rng.normal(size=(15, 2)),
+    ])
+    cl = spectral_clusterer.SpectralClusterer.from_preset(
+        "general", min_clusters=2, max_clusters=5)
+    params = cl.get_params()
+    self.assertEqual(2, params["min_clusters"])
+    self.assertEqual(5, params["max_clusters"])
+
+    cl_cloned = clone(cl)
+    cl_cloned.set_params(max_clusters=6)
+    self.assertEqual(6, cl_cloned.max_clusters)
+
+    ret = cl_cloned.fit(x)
+    self.assertIs(ret, cl_cloned)
+    self.assertEqual((30,), cl_cloned.labels_.shape)
+    self.assertEqual(2, cl_cloned.n_clusters_)
+    expected = np.array([0] * 15 + [1] * 15)
+    np.testing.assert_equal(
+        expected, utils.enforce_ordered_labels(cl_cloned.labels_))
+
+    # fit_predict with y=None (sklearn convention).
+    fp = utils.enforce_ordered_labels(cl_cloned.fit_predict(x, y=None))
+    np.testing.assert_equal(expected, fp)
+
+    with self.assertRaises(ValueError):
+      cl_cloned.set_params(unknown_param=1)
+
+  def test_sample_weight_and_sparse_affinity(self):
+    from spectralcluster import affinity as aff_mod
+    rng = np.random.default_rng(9)
+    x = np.vstack([
+        np.array([1.0, 0.0, 0.0]) + 0.05 * rng.normal(size=(20, 3)),
+        np.array([0.0, 1.0, 0.0]) + 0.05 * rng.normal(size=(20, 3)),
+    ])
+    weights = np.concatenate([np.full(20, 2.0), np.full(20, 0.5)])
+    cl = spectral_clusterer.SpectralClusterer.from_preset("general")
+    labels = utils.enforce_ordered_labels(cl.predict(x, sample_weight=weights))
+    np.testing.assert_equal(np.array([0] * 20 + [1] * 20), labels)
+
+    # Direct sparse affinity matrix in predict_with_affinity.
+    sp_aff = aff_mod.compute_self_tuning_affinity(
+        x, n_neighbors=8, sparse_output=True)
+    labels_sp = utils.enforce_ordered_labels(
+        cl.predict_with_affinity(sp_aff, sample_weight=weights))
+    np.testing.assert_equal(np.array([0] * 20 + [1] * 20), labels_sp)
+
+    # Weighted max_spectral_size pre-clustering path.
+    cl_red = spectral_clusterer.SpectralClusterer(
+        min_clusters=2,
+        max_clusters=4,
+        max_spectral_size=12,
+        laplacian_type=LaplacianType.GraphCut,
+        row_wise_renorm=True)
+    labels_red = utils.enforce_ordered_labels(
+        cl_red.predict(x, sample_weight=weights))
+    np.testing.assert_equal(np.array([0] * 20 + [1] * 20), labels_red)
+
+    with self.assertRaises(ValueError):
+      cl.predict(x, sample_weight=np.ones(5))
+    with self.assertRaises(ValueError):
+      cl.predict(x, sample_weight=-np.ones(40))
+
+  def test_symmetrize_min_product_and_adaptive_autotune(self):
+    mat = np.array([[1.0, 0.8, 0.2], [0.4, 1.0, 0.0], [0.2, 0.6, 1.0]])
+    np.testing.assert_allclose(
+        np.minimum(mat, mat.T),
+        refinement.Symmetrize(SymmetrizeType.Min).refine(mat))
+    np.testing.assert_allclose(
+        np.sqrt(mat * mat.T),
+        refinement.Symmetrize(SymmetrizeType.Product).refine(mat))
+
+    at = autotune.AutoTune(
+        p_percentile_min=0.4,
+        p_percentile_max=0.95,
+        init_search_step=0.05,
+        min_neighbors=10,
+        max_neighbor_fraction=0.25)
+    p_min_small, p_max_small = at.resolve_for_size(25)
+    p_min_large, p_max_large = at.resolve_for_size(1000)
+    self.assertAlmostEqual(0.75, p_min_small)
+    self.assertAlmostEqual(0.75, p_max_small)
+    self.assertAlmostEqual(0.75, p_min_large)
+    self.assertAlmostEqual(0.99, p_max_large)
+
 
 if __name__ == "__main__":
   unittest.main()

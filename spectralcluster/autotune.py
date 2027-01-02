@@ -37,7 +37,9 @@ class AutoTune:
                p_percentile_max: float = 0.95,
                init_search_step: float = 0.01,
                search_level: int = 1,
-               proxy: AutoTuneProxy = AutoTuneProxy.PercentileSqrtOverNME):
+               proxy: AutoTuneProxy = AutoTuneProxy.PercentileSqrtOverNME,
+               min_neighbors: typing.Optional[int] = None,
+               max_neighbor_fraction: typing.Optional[float] = None):
     """Initialization of the autotune arguments.
 
     Args:
@@ -46,6 +48,13 @@ class AutoTune:
       init_search_step: initial search step size for auto-tuning
       search_level: hierarchical search level for auto-tuning
       proxy: which proxy to minimize for auto-tuning
+      min_neighbors: optional minimum kept neighbors per row; when set,
+        dynamically adapts p_percentile_max to 1 - min_neighbors / n_samples
+        (clamped to [p_percentile_min, 0.995]) so AutoTune scales smoothly
+        from short clips to long multi-party meetings
+      max_neighbor_fraction: optional maximum fraction of rows kept as
+        neighbors (e.g. 0.25 as in Park et al. 2019); when set, adapts
+        p_percentile_min to max(p_percentile_min, 1 - max_neighbor_fraction)
     """
     if p_percentile_min < 0 or p_percentile_max > 1:
       raise ValueError(
@@ -56,14 +65,34 @@ class AutoTune:
       raise ValueError("init_search_step must be positive")
     if search_level < 1:
       raise ValueError("search_level must be >= 1")
+    if min_neighbors is not None and min_neighbors < 1:
+      raise ValueError("min_neighbors must be >= 1")
+    if max_neighbor_fraction is not None and not (
+        0.0 < max_neighbor_fraction <= 1.0):
+      raise ValueError("max_neighbor_fraction must be in (0, 1]")
     self.init_p_percentile_min = p_percentile_min
     self.init_p_percentile_max = p_percentile_max
     self.init_search_step = init_search_step
+    self.min_neighbors = min_neighbors
+    self.max_neighbor_fraction = max_neighbor_fraction
     self.reset()
     self.search_level = search_level
     if not isinstance(proxy, AutoTuneProxy):
       raise TypeError("proxy must be an instance of AutoTuneProxy")
     self.proxy = proxy
+
+  def resolve_for_size(self, n_samples: int) -> typing.Tuple[float, float]:
+    """Compute effective (p_min, p_max) adapted to matrix size n_samples."""
+    p_min = self.init_p_percentile_min
+    p_max = self.init_p_percentile_max
+    if self.max_neighbor_fraction is not None:
+      p_min = max(p_min, 1.0 - self.max_neighbor_fraction)
+    if self.min_neighbors is not None and n_samples > 1:
+      adaptive_max = 1.0 - float(self.min_neighbors) / float(n_samples)
+      p_max = min(0.995, max(p_min, adaptive_max))
+    if p_min > p_max:
+      p_min = p_max
+    return p_min, p_max
 
   def reset(self):
     """Reset the percentile search range to initial values."""
@@ -92,8 +121,11 @@ class AutoTune:
     self.search_step = search_step
     return self.get_percentile_range()
 
-  def tune(self, p_percentile_to_ratio: typing.Callable) -> (
-      typing.Tuple[np.ndarray, int, float]):
+  def tune(
+      self,
+      p_percentile_to_ratio: typing.Callable,
+      n_samples: typing.Optional[int] = None) -> (
+          typing.Tuple[np.ndarray, int, float]):
     """Tune the hyper-parameter p_percentile.
 
     Use a proxy ratio of DER to tune the hyper-parameter p_percentile. It also
@@ -103,14 +135,22 @@ class AutoTune:
     Args:
       p_percentile_to_ratio: a callable to compute the `ratio` given a
         `p_percentile` value
+      n_samples: optional sample count used to adapt [p_min, p_max] when
+        min_neighbors or max_neighbor_fraction is configured
 
     Returns:
       eigenvectors: sorted eigenvectors. numpy array of shape
-      (n_samples, n_samples)
+      (n_samples, K)
       n_clusters: number of clusters as an integer
       best_p_percentile: p_percentile value that minimizes the ratio
     """
     self.reset()
+    if n_samples is not None and (
+        self.min_neighbors is not None or
+        self.max_neighbor_fraction is not None):
+      p_min, p_max = self.resolve_for_size(n_samples)
+      self.p_percentile_min = p_min
+      self.p_percentile_max = p_max
     p_percentile_range = self.get_percentile_range()
     searched = dict()
     eigenvectors = np.empty((0, 0))

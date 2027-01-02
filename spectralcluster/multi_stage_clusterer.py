@@ -62,6 +62,16 @@ def match_labels(
 class MultiStageClusterer:
   """Multi-stage clustering class."""
 
+  @classmethod
+  def from_preset(cls, preset: str = "diarization", **overrides):
+    """Create a configured ``MultiStageClusterer`` from a named preset.
+
+    Supported presets: ``"diarization"``, ``"diarization_constrained"``,
+    ``"multistage2022"``.
+    """
+    from spectralcluster import configs
+    return configs.make_multistage_clusterer(preset, **overrides)
+
   def __init__(
       self,
       main_clusterer: spectral_clusterer.SpectralClusterer,
