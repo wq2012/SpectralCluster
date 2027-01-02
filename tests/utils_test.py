@@ -100,6 +100,34 @@ class TestComputeNumberOfClusters(unittest.TestCase):
     self.assertEqual(
         (1, 0.0), utils.compute_number_of_clusters(np.array([1.0])))
 
+  def test_regularized_ratio_eigengap(self):
+    # Near-zero disconnected eigenvalue followed by true gap at K=4.
+    # Plain Ratio blows up at K=2 (0.005 / 1e-7), whereas RegularizedRatio
+    # cleanly picks K=4.
+    eigs = np.array([0.0, 1e-7, 0.005, 0.015, 0.25, 0.40, 0.55])
+    k_plain, _ = utils.compute_number_of_clusters(
+        eigs, eigengap_type=utils.EigenGapType.Ratio, descend=False)
+    k_reg, _ = utils.compute_number_of_clusters(
+        eigs, eigengap_type=utils.EigenGapType.RegularizedRatio,
+        descend=False, eigengap_reg=0.02, min_clusters=1)
+    self.assertEqual(2, k_plain)
+    self.assertEqual(4, k_reg)
+
+    # Large Fiedler eigenvalue (single tight cluster) picks K=1 when
+    # min_clusters=1.
+    eigs_single = np.array([0.0, 0.48, 0.52, 0.58, 0.65])
+    k_single, _ = utils.compute_number_of_clusters(
+        eigs_single, eigengap_type=utils.EigenGapType.RegularizedRatio,
+        descend=False, eigengap_reg=0.02, min_clusters=1)
+    self.assertEqual(1, k_single)
+
+    # Descending RegularizedRatio on affinity eigenvalues.
+    eigs_desc = np.array([1.0, 0.95, 0.90, 0.20, 0.15, 0.10])
+    k_desc, _ = utils.compute_number_of_clusters(
+        eigs_desc, eigengap_type=utils.EigenGapType.RegularizedRatio,
+        descend=True, eigengap_reg=0.02)
+    self.assertEqual(3, k_desc)
+
 
 class TestEnforceOrderedLabels(unittest.TestCase):
   """Tests for the enforce_ordered_labels function."""

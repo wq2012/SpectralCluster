@@ -86,6 +86,53 @@ class TestAffinityFunctions(unittest.TestCase):
       affinity.make_affinity_function(
           "cosine")  # pytype: disable=wrong-arg-types
 
+  def test_vmf_affinity_dense_sparse_chunked_and_errors(self):
+    a_sparse = affinity.compute_vmf_affinity(
+        self.x, temperature=0.09, n_neighbors=8, adaptive_neighbors=False,
+        sparse_output=True)
+    a_dense = affinity.compute_vmf_affinity(
+        self.x, temperature=0.09, n_neighbors=8, adaptive_neighbors=False,
+        sparse_output=False)
+    self.assertTrue(sparse.issparse(a_sparse))
+    np.testing.assert_allclose(a_dense, a_sparse.toarray(), atol=1e-12)
+    np.testing.assert_allclose(a_dense, a_dense.T, atol=1e-12)
+    np.testing.assert_allclose(np.diag(a_dense), np.zeros(30))
+
+    # Mutual edges are bounded above by symmetric average edges.
+    a_mut = affinity.compute_vmf_affinity(
+        self.x, temperature=0.09, n_neighbors=8, adaptive_neighbors=False,
+        mutual=True, sparse_output=False)
+    self.assertTrue(np.all(a_mut <= a_dense + 1e-12))
+
+    # Chunked float32 path (N > 512) matches symmetry & finiteness.
+    rng = np.random.default_rng(7)
+    x_big = rng.normal(size=(600, 16))
+    a_big = affinity.compute_vmf_affinity(x_big, sparse_output=True)
+    self.assertEqual((600, 600), a_big.shape)
+    self.assertTrue(np.all(np.isfinite(a_big.data)))
+    diff_sym = a_big - a_big.T
+    self.assertTrue(
+        diff_sym.nnz == 0 or float(np.max(np.abs(diff_sym.data))) <= 1e-12)
+
+    # Edge cases N=0, N=1, N=2 and invalid arguments.
+    self.assertEqual(
+        (0, 0),
+        affinity.compute_vmf_affinity(np.zeros((0, 3))).shape)
+    self.assertEqual(
+        (1, 1),
+        affinity.compute_vmf_affinity(np.ones((1, 3))).shape)
+    a_two = affinity.compute_vmf_affinity(
+        self.x[:2], sparse_output=False)
+    self.assertEqual((2, 2), a_two.shape)
+    self.assertGreater(a_two[0, 1], 0.0)
+
+    with self.assertRaises(ValueError):
+      affinity.compute_vmf_affinity(self.x, temperature=0.0)
+    with self.assertRaises(ValueError):
+      affinity.compute_vmf_affinity(self.x, n_neighbors=0)
+    with self.assertRaises(ValueError):
+      affinity.compute_vmf_affinity(self.x, min_neighbors=0)
+
 
 if __name__ == "__main__":
   unittest.main()

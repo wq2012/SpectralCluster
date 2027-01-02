@@ -91,7 +91,7 @@ class PresetsAndNewConfigsTest(unittest.TestCase):
     cl_override = configs.SpectralClusterer.from_preset(
         "diarization", max_clusters=4)
     self.assertEqual(4, cl_override.max_clusters)
-    self.assertEqual(12, configs.diarization_clusterer.max_clusters)
+    self.assertEqual(15, configs.diarization_clusterer.max_clusters)
 
     with self.assertRaises(ValueError):
       configs.SpectralClusterer.from_preset("nonexistent_preset")

@@ -10,7 +10,9 @@ import typing
 EPS = 1e-10
 _TRUNCATED_MIN_N = 128
 _EIGSH_MIN_N = 400
-_SPARSE_DENSITY_THRESHOLD = 0.30
+_SPARSE_DENSITY_THRESHOLD = 0.03
+_EIGSH_MAX_SHIFT = 4.0
+_EIGSH_TOL = 1e-7
 
 
 class EigenGapType(enum.Enum):
@@ -26,6 +28,11 @@ class EigenGapType(enum.Enum):
   # Picks the largest K whose rotated eigenvector alignment cost is within
   # tolerance of the global minimum.
   AlignmentCost = enum.auto()
+
+  # Regularized eigengap ratio (lambda_{i+1} - lambda_i) / (lambda_i + reg),
+  # interpolating between NormalizedDiff near 0 and Ratio for larger
+  # eigenvalues while preventing near-zero blowup on sparse/disconnected graphs.
+  RegularizedRatio = enum.auto()
 
 
 def compute_affinity_matrix(embeddings: np.ndarray) -> np.ndarray:
@@ -52,6 +59,11 @@ def compute_affinity_matrix(embeddings: np.ndarray) -> np.ndarray:
   return affinity
 
 
+def _deterministic_v0(n: int) -> np.ndarray:
+  """Deterministic pseudo-random starting vector for Lanczos (eigsh)."""
+  return np.random.default_rng(0).standard_normal(n)
+
+
 def compute_max_eigenvalue(
     input_matrix: typing.Union[np.ndarray, sparse.spmatrix]) -> float:
   """Compute the largest real eigenvalue of a square matrix.
@@ -72,9 +84,10 @@ def compute_max_eigenvalue(
     mat = input_matrix.tocsr()
     if n >= 8:
       try:
-        v0 = np.ones(n, dtype=np.float64)
+        v0 = _deterministic_v0(n)
         vals = sparse_linalg.eigsh(
-            mat, k=1, which="LA", return_eigenvectors=False, v0=v0)
+            mat, k=1, which="LA", return_eigenvectors=False,
+            tol=_EIGSH_TOL, v0=v0)
         return float(vals[0])
       except (sparse_linalg.ArpackError, ValueError, RuntimeError):
         pass
@@ -95,9 +108,10 @@ def compute_max_eigenvalue(
             if np.count_nonzero(input_matrix) < (
                 _SPARSE_DENSITY_THRESHOLD * n * n)
             else input_matrix)
-        v0 = np.ones(n, dtype=np.float64)
+        v0 = _deterministic_v0(n)
         vals = sparse_linalg.eigsh(
-            mat, k=1, which="LA", return_eigenvectors=False, v0=v0)
+            mat, k=1, which="LA", return_eigenvectors=False,
+            tol=_EIGSH_TOL, v0=v0)
         return float(vals[0])
       except (sparse_linalg.ArpackError, ValueError, RuntimeError):
         pass
@@ -111,24 +125,74 @@ def compute_max_eigenvalue(
   return float(np.max(vals))
 
 
-def _sparse_symmetric_eigh(
-    input_matrix: sparse.spmatrix,
+def compute_min_eigenvalue(
+    input_matrix: typing.Union[np.ndarray, sparse.spmatrix]) -> float:
+  """Compute the smallest real eigenvalue of a symmetric square matrix."""
+  n = input_matrix.shape[0]
+  if n == 0:
+    return 0.0
+  if sparse.issparse(input_matrix):
+    mat = input_matrix.tocsr().astype(np.float64)
+    if n >= 8:
+      try:
+        v0 = _deterministic_v0(n)
+        vals = sparse_linalg.eigsh(
+            mat, k=1, which="SA", return_eigenvectors=False,
+            tol=_EIGSH_TOL, v0=v0)
+        return float(vals[0])
+      except (sparse_linalg.ArpackError, ValueError, RuntimeError):
+        pass
+    dense = mat.toarray()
+    dense = 0.5 * (dense + dense.T)
+    vals = linalg.eigh(
+        dense, subset_by_index=[0, 0], eigvals_only=True, driver="evr")
+    return float(vals[0])
+  if (np.isrealobj(input_matrix) and
+      np.all(np.isfinite(input_matrix)) and
+      np.allclose(input_matrix, input_matrix.T)):
+    if n >= _EIGSH_MIN_N:
+      try:
+        mat = (
+            sparse.csr_matrix(input_matrix)
+            if np.count_nonzero(input_matrix) < (
+                _SPARSE_DENSITY_THRESHOLD * n * n)
+            else input_matrix)
+        v0 = _deterministic_v0(n)
+        vals = sparse_linalg.eigsh(
+            mat, k=1, which="SA", return_eigenvectors=False,
+            tol=_EIGSH_TOL, v0=v0)
+        return float(vals[0])
+      except (sparse_linalg.ArpackError, ValueError, RuntimeError):
+        pass
+    vals = linalg.eigh(
+        input_matrix, subset_by_index=[0, 0], eigvals_only=True, driver="evr")
+    return float(vals[0])
+  vals = np.linalg.eigvals(input_matrix).real
+  return float(np.min(vals))
+
+
+def _sparse_connected_symmetric_eigh(
+    mat: sparse.csr_matrix,
     k: int,
     descend: bool) -> typing.Tuple[np.ndarray, np.ndarray]:
-  """Compute top-k or bottom-k eigenpairs of a real symmetric sparse matrix."""
-  n = input_matrix.shape[0]
-  mat = input_matrix.tocsr().astype(np.float64)
-  if n >= 64 and k < n - 2:
+  """Compute top-k or bottom-k eigenpairs of a connected sparse sym matrix."""
+  n = mat.shape[0]
+  if n == 1:
+    return np.array([float(mat[0, 0])]), np.ones((1, 1), dtype=np.float64)
+  if n >= 256 and k < n - 2:
     try:
-      v0 = np.ones(n, dtype=np.float64)
+      v0 = _deterministic_v0(n)
       if descend:
-        vals, vecs = sparse_linalg.eigsh(mat, k=k, which="LA", v0=v0)
+        vals, vecs = sparse_linalg.eigsh(
+            mat, k=k, which="LA", tol=_EIGSH_TOL, v0=v0)
         return vals, vecs
       row_abs_sum = np.asarray(np.abs(mat).sum(axis=1)).ravel()
       shift = float(np.max(row_abs_sum)) + 1.0
-      shifted = sparse.eye(n, format="csr", dtype=np.float64) * shift - mat
-      vals_s, vecs = sparse_linalg.eigsh(shifted, k=k, which="LA", v0=v0)
-      return shift - vals_s, vecs
+      if shift <= _EIGSH_MAX_SHIFT or n > 2048:
+        shifted = sparse.eye(n, format="csr", dtype=np.float64) * shift - mat
+        vals_s, vecs = sparse_linalg.eigsh(
+            shifted, k=k, which="LA", tol=_EIGSH_TOL, v0=v0)
+        return shift - vals_s, vecs
     except (sparse_linalg.ArpackError, ValueError, RuntimeError):
       pass
   dense = mat.toarray()
@@ -137,6 +201,50 @@ def _sparse_symmetric_eigh(
     subset = [n - k, n - 1] if descend else [0, k - 1]
     return linalg.eigh(dense, subset_by_index=subset, driver="evr")
   return np.linalg.eigh(dense)
+
+
+def _sparse_symmetric_eigh(
+    input_matrix: sparse.spmatrix,
+    k: int,
+    descend: bool) -> typing.Tuple[np.ndarray, np.ndarray]:
+  """Compute top-k or bottom-k eigenpairs of a real symmetric sparse matrix.
+
+  Decomposes disconnected graphs into connected components so exact degenerate
+  component eigenvalues (e.g. mu = 1.0 for normalized similarity or lambda = 0
+  for Laplacians) are never missed by single-vector Lanczos (ARPACK).
+  """
+  n = input_matrix.shape[0]
+  mat = input_matrix.tocsr().astype(np.float64)
+  n_comp, comp_labels = sparse.csgraph.connected_components(
+      mat, directed=False)
+  if n_comp <= 1:
+    return _sparse_connected_symmetric_eigh(mat, k, descend)
+
+  comp_results = []
+  all_vals = []
+  for c in range(n_comp):
+    idx = np.flatnonzero(comp_labels == c)
+    kc = min(k, int(idx.size))
+    sub_mat = mat[idx][:, idx]
+    sub_vals, sub_vecs = _sparse_connected_symmetric_eigh(
+        sub_mat, kc, descend)
+    comp_results.append((idx, sub_vals, sub_vecs))
+    all_vals.append(sub_vals)
+
+  flat_vals = np.concatenate(all_vals)
+  order = np.argsort(-flat_vals) if descend else np.argsort(flat_vals)
+  selected = order[:k]
+  out_vals = flat_vals[selected]
+  out_vecs = np.zeros((n, selected.size), dtype=np.float64)
+
+  # Map each global flat index back to its (component, local_col).
+  offsets = np.cumsum([0] + [r[1].size for r in comp_results])
+  for out_col, flat_i in enumerate(selected):
+    c = int(np.searchsorted(offsets, flat_i, side="right")) - 1
+    local_col = int(flat_i - offsets[c])
+    idx, _, sub_vecs = comp_results[c]
+    out_vecs[idx, out_col] = sub_vecs[:, local_col]
+  return out_vals, out_vecs
 
 
 def _truncated_symmetric_eigh(
@@ -149,22 +257,27 @@ def _truncated_symmetric_eigh(
     try:
       is_sparse = (
           np.count_nonzero(input_matrix) < _SPARSE_DENSITY_THRESHOLD * n * n)
-      v0 = np.ones(n, dtype=np.float64)
+      v0 = _deterministic_v0(n)
       if descend:
         mat = sparse.csr_matrix(input_matrix) if is_sparse else input_matrix
-        vals, vecs = sparse_linalg.eigsh(mat, k=k, which="LA", v0=v0)
+        vals, vecs = sparse_linalg.eigsh(
+            mat, k=k, which="LA", tol=_EIGSH_TOL, v0=v0)
         return vals, vecs
       # Shift so smallest eigenvalues of M become largest eigenvalues of S.
+      # Only use shifted Lanczos when shift is small (normalized Laplacians);
+      # for large-shift unnormalized Laplacians, LAPACK evr is much faster.
       shift = float(np.max(np.sum(np.abs(input_matrix), axis=1))) + 1.0
-      if is_sparse:
-        shifted = (
-            sparse.eye(n, format="csr", dtype=np.float64) * shift -
-            sparse.csr_matrix(input_matrix))
-      else:
-        shifted = -np.asarray(input_matrix, dtype=np.float64)
-        shifted[np.diag_indices(n)] += shift
-      vals_s, vecs = sparse_linalg.eigsh(shifted, k=k, which="LA", v0=v0)
-      return shift - vals_s, vecs
+      if shift <= _EIGSH_MAX_SHIFT:
+        if is_sparse:
+          shifted = (
+              sparse.eye(n, format="csr", dtype=np.float64) * shift -
+              sparse.csr_matrix(input_matrix))
+        else:
+          shifted = -np.asarray(input_matrix, dtype=np.float64)
+          shifted[np.diag_indices(n)] += shift
+        vals_s, vecs = sparse_linalg.eigsh(
+            shifted, k=k, which="LA", tol=_EIGSH_TOL, v0=v0)
+        return shift - vals_s, vecs
     except (sparse_linalg.ArpackError, ValueError, RuntimeError):
       pass
 
@@ -254,7 +367,9 @@ def compute_number_of_clusters(
     eigengap_type: EigenGapType = EigenGapType.Ratio,
     descend: bool = True,
     eps: float = EPS,
-    max_eigenvalue: typing.Optional[float] = None) -> typing.Tuple[int, float]:
+    max_eigenvalue: typing.Optional[float] = None,
+    eigengap_reg: float = 0.02,
+    min_clusters: int = 2) -> typing.Tuple[int, float]:
   """Compute number of clusters using EigenGap principle.
 
   Use maximum EigenGap principle to find the number of clusters.
@@ -268,6 +383,9 @@ def compute_number_of_clusters(
     eps: a small value for numerical stability
     max_eigenvalue: optional largest eigenvalue of the full spectrum for
       NormalizedDiff when eigenvalues is truncated
+    eigengap_reg: additive regularization floor for RegularizedRatio
+    min_clusters: minimum cluster count considered when using RegularizedRatio
+      on ascending Laplacian eigenvalues (setting 1 also inspects Fiedler gap)
 
   Returns:
     max_delta_index: number of clusters as an integer
@@ -287,14 +405,24 @@ def compute_number_of_clusters(
   eig_norm = float(
       max_eigenvalue if max_eigenvalue is not None else np.max(eigenvalues))
   eig_norm = max(eig_norm, eps)
+  reg = max(float(eigengap_reg), eps)
 
   if not descend:
-    # The first eigen value is always 0 in an ascending order
-    for i in range(1, range_end - 1):
+    # The first eigen value is always 0 in an ascending order.
+    # For RegularizedRatio with min_clusters == 1, also inspect the Fiedler
+    # gap (i = 0) so tight single-cluster graphs select K = 1 directly.
+    start_i = (
+        0 if (eigengap_type == EigenGapType.RegularizedRatio and
+              min_clusters == 1) else 1)
+    for i in range(start_i, range_end - 1):
       if eigengap_type == EigenGapType.Ratio:
         delta = eigenvalues[i + 1] / (eigenvalues[i] + eps)
       elif eigengap_type == EigenGapType.NormalizedDiff:
         delta = (eigenvalues[i + 1] - eigenvalues[i]) / eig_norm
+      elif eigengap_type == EigenGapType.RegularizedRatio:
+        delta = (
+            (eigenvalues[i + 1] - eigenvalues[i]) /
+            (max(float(eigenvalues[i]), 0.0) + reg))
       else:
         raise ValueError("Unsupported eigengap_type")
       if delta > max_delta:
@@ -308,6 +436,10 @@ def compute_number_of_clusters(
         delta = eigenvalues[i - 1] / (eigenvalues[i] + eps)
       elif eigengap_type == EigenGapType.NormalizedDiff:
         delta = (eigenvalues[i - 1] - eigenvalues[i]) / eig_norm
+      elif eigengap_type == EigenGapType.RegularizedRatio:
+        delta = (
+            (eigenvalues[i - 1] - eigenvalues[i]) /
+            (max(float(eigenvalues[i]), 0.0) + reg))
       else:
         raise ValueError("Unsupported eigengap_type")
       if delta > max_delta:

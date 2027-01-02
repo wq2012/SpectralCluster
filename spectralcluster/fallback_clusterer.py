@@ -14,9 +14,11 @@ https://arxiv.org/abs/2210.13690
 from dataclasses import dataclass
 import enum
 import numpy as np
+from scipy import sparse
 from sklearn.cluster import AgglomerativeClustering
 from sklearn.mixture import GaussianMixture
 from spectralcluster import naive_clusterer
+from spectralcluster import utils
 import typing
 
 
@@ -94,6 +96,10 @@ class FallbackOptions:
   # Random seed for GaussianMixture in AffinityGmmBic.
   random_state: int = 0
 
+  # Optional maximum number of evenly subsampled points used by
+  # check_single_cluster to keep single-speaker detection O(1) for large N.
+  single_cluster_max_samples: typing.Optional[int] = None
+
 
 class FallbackClusterer:
   """Fallback clusterer.
@@ -127,9 +133,10 @@ class FallbackClusterer:
     return self.clusterer.fit_predict(embeddings)
 
 
-def check_single_cluster(fallback_options: FallbackOptions,
-                         embeddings: typing.Optional[np.ndarray],
-                         affinity: np.ndarray) -> bool:
+def check_single_cluster(
+    fallback_options: FallbackOptions,
+    embeddings: typing.Optional[np.ndarray],
+    affinity: typing.Union[np.ndarray, sparse.spmatrix]) -> bool:
   """Check whether this is only a single cluster.
 
   This function is only called when min_clusters==1.
@@ -137,39 +144,73 @@ def check_single_cluster(fallback_options: FallbackOptions,
   Args:
     fallback_options: an object of FallbackOptions
     embeddings: numpy array of shape (n_samples, n_features)
-    affinity: the affinity matrix of shape (n_samples, n_samples)
+    affinity: dense or sparse affinity matrix of shape (n_samples, n_samples)
 
   Returns:
     a boolean, where True means there is only a single cluster
   """
+  n = affinity.shape[0]
+  max_samples = fallback_options.single_cluster_max_samples
+  sub_idx = None
+  if max_samples is not None and n > max_samples:
+    sub_idx = np.linspace(0, n - 1, max_samples, dtype=int)
+
+  if (fallback_options.single_cluster_condition ==
+      SingleClusterCondition.FallbackClusterer):
+    if embeddings is None:
+      raise ValueError(
+          "embeddings must be provided when single_cluster_condition is "
+          "FallbackClusterer")
+    sub_emb = embeddings[sub_idx] if sub_idx is not None else embeddings
+    temp_clusterer = FallbackClusterer(fallback_options)
+    temp_labels = temp_clusterer.predict(sub_emb)
+    return bool(np.unique(temp_labels).size == 1)
+
+  # Materialize a dense affinity matrix (optionally subsampled) for
+  # affinity-based single-cluster checks. For sparse k-NN affinities, compute
+  # dense cosine affinity from embeddings when available so zero entries do
+  # not falsely look bimodal.
+  if sparse.issparse(affinity):
+    if embeddings is not None:
+      sub_emb = embeddings[sub_idx] if sub_idx is not None else embeddings
+      aff = utils.compute_affinity_matrix(sub_emb)
+    elif sub_idx is not None:
+      aff = affinity[sub_idx][:, sub_idx].toarray()
+    else:
+      aff = affinity.toarray()
+  elif sub_idx is not None:
+    aff = affinity[np.ix_(sub_idx, sub_idx)]
+  else:
+    aff = affinity
+
   if (fallback_options.single_cluster_condition ==
       SingleClusterCondition.AllAffinity):
-    if (affinity.min() >
+    if (aff.min() >
         fallback_options.single_cluster_affinity_threshold):
       return True
   elif (fallback_options.single_cluster_condition ==
         SingleClusterCondition.NeighborAffinity):
-    neighbor_affinity = np.diag(affinity, k=1)
+    neighbor_affinity = np.diag(aff, k=1)
     if (neighbor_affinity.min() >
         fallback_options.single_cluster_affinity_threshold):
       return True
   elif (fallback_options.single_cluster_condition ==
         SingleClusterCondition.AffinityStd):
-    if (np.std(affinity) <
+    if (np.std(aff) <
         fallback_options.single_cluster_affinity_threshold):
       return True
   elif (fallback_options.single_cluster_condition ==
         SingleClusterCondition.AffinityGmmBic):
     # Compute upper triangular matrix values to exclude diagonal values.
     if (fallback_options.single_cluster_affinity_diagonal_offset >=
-        affinity.shape[0] - 1):
+        aff.shape[0] - 1):
       raise ValueError(
           "single_cluster_affinity_diagonal_offset must be significantly "
           "smaller than affinity matrix dimension")
     upper_indices = np.triu_indices(
-        affinity.shape[0],
+        aff.shape[0],
         fallback_options.single_cluster_affinity_diagonal_offset)
-    affinity_values = np.expand_dims(affinity[upper_indices], 1)
+    affinity_values = np.expand_dims(aff[upper_indices], 1)
     if np.ptp(affinity_values) <= 1e-12:
       return True
 
@@ -183,16 +224,6 @@ def check_single_cluster(fallback_options: FallbackOptions,
     bic1 = gmm1.bic(affinity_values)
     bic2 = gmm2.bic(affinity_values)
     return bic1 < bic2
-  elif (fallback_options.single_cluster_condition ==
-        SingleClusterCondition.FallbackClusterer):
-    if embeddings is None:
-      raise ValueError(
-          "embeddings must be provided when single_cluster_condition is "
-          "FallbackClusterer")
-    temp_clusterer = FallbackClusterer(fallback_options)
-    temp_labels = temp_clusterer.predict(embeddings)
-    if np.unique(temp_labels).size == 1:
-      return True
   else:
     raise TypeError("Unsupported single_cluster_condition")
   return False
