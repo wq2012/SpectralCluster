@@ -76,7 +76,8 @@ def weighted_ward_compress(
     if w.shape[0] != n:
       raise ValueError("weights must have length equal to n_samples")
 
-  sim = np.clip(np.matmul(unit, unit.T), -1.0, 1.0)
+  unit32 = unit.astype(np.float32, copy=False)
+  sim = np.clip(np.matmul(unit32, unit32.T).astype(np.float64), -1.0, 1.0)
   sq_d = np.maximum(2.0 * (1.0 - sim), 0.0)
   cost = (w[:, None] * w[None, :]) / (w[:, None] + w[None, :]) * sq_d
   np.fill_diagonal(cost, np.inf)
@@ -85,7 +86,7 @@ def weighted_ward_compress(
   row_min_val = cost[np.arange(n), row_min_idx]
 
   active = np.ones(n, dtype=bool)
-  members = [[i] for i in range(n)]
+  parent = np.arange(n, dtype=np.intp)
   for _ in range(n - n_clusters):
     a = int(np.argmin(row_min_val))
     b = int(row_min_idx[a])
@@ -102,8 +103,7 @@ def weighted_ward_compress(
     sq_d[:, a] = new_sq_d
     sq_d[a, a] = 0.0
     w[a] = wab
-    members[a].extend(members[b])
-    members[b] = []
+    parent[b] = a
     active[b] = False
 
     new_cost = (wab * w) / (wab + w) * new_sq_d
@@ -126,19 +126,21 @@ def weighted_ward_compress(
     if np.any(better):
       row_min_val[better] = new_cost[better]
       row_min_idx[better] = a
-    for i in np.flatnonzero(stale):
-      ni = int(np.argmin(cost[i]))
-      row_min_idx[i] = ni
-      row_min_val[i] = cost[i, ni]
+    stale_idx = np.flatnonzero(stale)
+    if stale_idx.size > 0:
+      ni = np.argmin(cost[stale_idx], axis=1)
+      row_min_idx[stale_idx] = ni
+      row_min_val[stale_idx] = cost[stale_idx, ni]
 
-  labels = np.empty(n, dtype=int)
-  cid = 0
-  for i in range(n):
-    if active[i]:
-      for idx in members[i]:
-        labels[idx] = cid
-      cid += 1
-  return labels
+  # Resolve union-find roots and compact cluster IDs in deterministic order.
+  roots = parent.copy()
+  while True:
+    nxt = roots[roots]
+    if np.array_equal(nxt, roots):
+      break
+    roots = nxt
+  _, labels = np.unique(roots, return_inverse=True)
+  return labels.astype(int)
 
 
 def match_labels(
@@ -194,6 +196,7 @@ class MultiStageClusterer:
       constraint_threshold: float = 1.0,
       turn_only_single_speaker: bool = False,
       pre_clusterer_type: PreClustererType = PreClustererType.CompleteLinkage,
+      recluster_every: int = 1,
   ):
     if L < 0:
       raise ValueError("L must be >= 0")
@@ -203,11 +206,14 @@ class MultiStageClusterer:
       raise ValueError("U2 must be > U1")
     if not isinstance(pre_clusterer_type, PreClustererType):
       raise TypeError("pre_clusterer_type must be a PreClustererType")
+    if recluster_every < 1:
+      raise ValueError("recluster_every must be >= 1")
     self.deflicker = deflicker
     self.weighted_compression = weighted_compression
     self.constraint_threshold = constraint_threshold
     self.turn_only_single_speaker = turn_only_single_speaker
     self.pre_clusterer_type = pre_clusterer_type
+    self.recluster_every = int(recluster_every)
 
     # Main clusterer.
     self.main = copy.copy(main_clusterer)
@@ -285,6 +291,12 @@ class MultiStageClusterer:
     self._last_cache_idx = -1
     self._cache_constraints: typing.Optional[np.ndarray] = None
 
+    # Strided re-clustering fast-assignment cache.
+    self._cluster_centroids: typing.Optional[np.ndarray] = None
+    self._cluster_ids: typing.Optional[np.ndarray] = None
+    self._steps_since_recluster: int = 0
+    self._needs_flush: bool = False
+
   def _append_cache(self, embedding: np.ndarray):
     """Append a single embedding to the pre-allocated cache buffer."""
     vec = np.asarray(embedding).reshape(-1)
@@ -360,6 +372,144 @@ class MultiStageClusterer:
     np.fill_diagonal(agg, 0.0)
     return np.clip(agg, -1.0, 1.0)
 
+  def _update_cluster_centroids(
+      self,
+      embeddings: np.ndarray,
+      labels: np.ndarray,
+      weights: typing.Optional[np.ndarray] = None):
+    """Cache L2-normalized cluster centroids for O(K) fast-assign steps."""
+    if embeddings.shape[0] == 0:
+      self._cluster_centroids = None
+      self._cluster_ids = None
+      return
+    uniq, inv = np.unique(labels, return_inverse=True)
+    cents = utils.get_cluster_centroids(embeddings, inv, weights=weights)
+    norms = np.linalg.norm(cents, axis=1, keepdims=True)
+    self._cluster_centroids = (
+        cents / np.maximum(norms, utils.EPS)).astype(np.float64, copy=False)
+    self._cluster_ids = uniq.astype(int, copy=False)
+
+  def _run_full_clustering(
+      self,
+      allow_compress: bool,
+      same_len_deflicker: bool) -> np.ndarray:
+    """Execute full main/pre clustering + optional U2 compression + deflicker.
+    """
+    cache_view = self.cache
+    assert cache_view is not None
+    use_constraints = (
+        self._has_turn_scores and self.main.constraint_options is not None)
+
+    centroid_embs: np.ndarray
+    centroid_raw_labels: np.ndarray
+    centroid_weights: typing.Optional[np.ndarray]
+
+    if self.num_embeddings <= self.U1:
+      c_mat = (
+          self._cache_constraints[:self._cache_len, :self._cache_len]
+          if (use_constraints and self._cache_constraints is not None)
+          else None)
+      raw_final = self.main.predict(cache_view, constraint_matrix=c_mat)
+      centroid_embs = cache_view
+      centroid_raw_labels = raw_final
+      centroid_weights = None
+    else:
+      active_weights = (
+          self._cache_weights[:self._cache_len]
+          if (self.weighted_compression and self._cache_weights is not None)
+          else None)
+      if self.pre_clusterer_type == PreClustererType.WeightedWard:
+        pre_labels = weighted_ward_compress(
+            cache_view, active_weights, self.U1)
+      else:
+        pre_labels = self.pre.fit_predict(cache_view)
+      pre_centroids = utils.get_cluster_centroids(
+          cache_view, pre_labels, weights=active_weights)
+      c_mat = (
+          self._compress_constraints(pre_labels, pre_centroids.shape[0])
+          if use_constraints else None)
+      main_labels = self.main.predict(pre_centroids, constraint_matrix=c_mat)
+
+      raw_final = utils.chain_labels(
+          self.compression_labels,
+          utils.chain_labels(pre_labels, main_labels))
+
+      centroid_embs = pre_centroids
+      centroid_raw_labels = main_labels
+      centroid_weights = (
+          np.bincount(
+              pre_labels,
+              weights=active_weights,
+              minlength=pre_centroids.shape[0])
+          if active_weights is not None else None)
+
+      # Dynamic compression.
+      if allow_compress and self._cache_len == self.U2:
+        n_c = pre_centroids.shape[0]
+        self._cache_buf[:n_c] = pre_centroids
+        if self._cache_weights is not None:
+          if self.weighted_compression:
+            new_w = np.bincount(
+                pre_labels,
+                weights=self._cache_weights[:self._cache_len],
+                minlength=n_c)
+            self._cache_weights[:n_c] = new_w
+          else:
+            self._cache_weights[:n_c] = 1.0
+        if self._cache_constraints is not None and self._has_turn_scores:
+          comp_c = self._compress_constraints(pre_labels, n_c)
+          self._cache_constraints.fill(0.0)
+          if comp_c is not None:
+            self._cache_constraints[:n_c, :n_c] = comp_c
+          if self._last_cache_idx >= 0:
+            self._last_cache_idx = int(pre_labels[self._last_cache_idx])
+        self._cache_len = n_c
+        self.compression_labels = utils.chain_labels(
+            self.compression_labels, pre_labels)
+
+    # Deflicker.
+    final_labels = raw_final
+    if self.num_embeddings > 1:
+      if self.deflicker == Deflicker.OrderBased:
+        final_labels = utils.enforce_ordered_labels(final_labels)
+      elif (self.deflicker == Deflicker.Hungarian and
+            self.previous_output is not None):
+        prev_ref = (
+            self.previous_output[:-1]
+            if same_len_deflicker else self.previous_output)
+        if prev_ref.shape[0] + 1 == final_labels.shape[0]:
+          final_labels = match_labels(final_labels, prev_ref)
+
+    if self.recluster_every > 1:
+      uniq_raw, first_pos = np.unique(raw_final, return_index=True)
+      rmap = {
+          int(r): int(final_labels[p])
+          for r, p in zip(uniq_raw, first_pos)
+      }
+      mapped_c_labels = np.array(
+          [rmap.get(int(v), int(v)) for v in centroid_raw_labels], dtype=int)
+      self._update_cluster_centroids(
+          centroid_embs, mapped_c_labels, weights=centroid_weights)
+
+    self._steps_since_recluster = 0
+    self._needs_flush = False
+    self.previous_output = final_labels
+    return final_labels
+
+  def flush(self) -> np.ndarray:
+    """Run a final full clustering pass if recent steps used strided assign.
+
+    When ``recluster_every > 1``, call ``flush()`` at the end of a stream to
+    obtain exact full-precision labels identical to ``recluster_every=1``.
+    When no steps are pending, returns ``previous_output`` immediately.
+    """
+    if self.previous_output is None or self.num_embeddings == 0:
+      return np.array([], dtype=int)
+    if not self._needs_flush:
+      return self.previous_output
+    return self._run_full_clustering(
+        allow_compress=False, same_len_deflicker=True)
+
   def streaming_predict(
       self,
       embedding: np.ndarray,
@@ -391,6 +541,10 @@ class MultiStageClusterer:
     if self.num_embeddings == 1:
       final_labels = np.array([0])
       self.previous_output = final_labels
+      if self.recluster_every > 1 and self.cache is not None:
+        self._update_cluster_centroids(self.cache, final_labels)
+      self._steps_since_recluster = 0
+      self._needs_flush = False
       return final_labels
 
     # Optional Stage 0 shortcut from arXiv:2210.13690 Section 3.1:
@@ -402,78 +556,41 @@ class MultiStageClusterer:
       self.previous_output = final_labels
       return final_labels
 
-    cache_view = self.cache
-    assert cache_view is not None
+    if self.num_embeddings > self.U1 and self.compression_labels is not None:
+      self.compression_labels = np.append(
+          self.compression_labels, int(self.compression_labels.max()) + 1)
+
     use_constraints = (
         self._has_turn_scores and self.main.constraint_options is not None)
+    is_turn_event = (
+        speaker_turn_score is not None and
+        speaker_turn_score > self.constraint_threshold)
+    can_skip = (
+        self.recluster_every > 1 and
+        self.num_embeddings > (
+            self.main.fallback_options.spectral_min_embeddings) and
+        self._cache_len < self.U2 and
+        self._steps_since_recluster + 1 < self.recluster_every and
+        self._cluster_centroids is not None and
+        self._cluster_ids is not None and
+        self.previous_output is not None and
+        not (use_constraints and is_turn_event))
+    if can_skip:
+      assert self._cluster_centroids is not None
+      assert self._cluster_ids is not None
+      assert self.previous_output is not None
+      vec = np.asarray(embedding, dtype=np.float64).reshape(-1)
+      vec = vec / max(float(np.linalg.norm(vec)), utils.EPS)
+      sims = np.matmul(self._cluster_centroids, vec)
+      best_id = int(self._cluster_ids[int(np.argmax(sims))])
+      final_labels = np.append(self.previous_output, best_id)
+      self.previous_output = final_labels
+      self._steps_since_recluster += 1
+      self._needs_flush = True
+      return final_labels
 
-    # Using fallback or main clusterer only.
-    if self.num_embeddings <= self.U1:
-      c_mat = (
-          self._cache_constraints[:self._cache_len, :self._cache_len]
-          if (use_constraints and self._cache_constraints is not None)
-          else None)
-      final_labels = self.main.predict(cache_view, constraint_matrix=c_mat)
-    else:
-      # Run pre-clusterer.
-      if self.compression_labels is not None:
-        self.compression_labels = np.append(
-            self.compression_labels, int(self.compression_labels.max()) + 1)
-      active_weights = (
-          self._cache_weights[:self._cache_len]
-          if (self.weighted_compression and self._cache_weights is not None)
-          else None)
-      if self.pre_clusterer_type == PreClustererType.WeightedWard:
-        pre_labels = weighted_ward_compress(
-            cache_view, active_weights, self.U1)
-      else:
-        pre_labels = self.pre.fit_predict(cache_view)
-      pre_centroids = utils.get_cluster_centroids(
-          cache_view, pre_labels, weights=active_weights)
-      c_mat = (
-          self._compress_constraints(pre_labels, pre_centroids.shape[0])
-          if use_constraints else None)
-      main_labels = self.main.predict(pre_centroids, constraint_matrix=c_mat)
-
-      final_labels = utils.chain_labels(
-          self.compression_labels,
-          utils.chain_labels(pre_labels, main_labels))
-
-      # Dynamic compression.
-      if self._cache_len == self.U2:
-        n_c = pre_centroids.shape[0]
-        self._cache_buf[:n_c] = pre_centroids
-        if self._cache_weights is not None:
-          if self.weighted_compression:
-            new_w = np.bincount(
-                pre_labels,
-                weights=self._cache_weights[:self._cache_len],
-                minlength=n_c)
-            self._cache_weights[:n_c] = new_w
-          else:
-            self._cache_weights[:n_c] = 1.0
-        if self._cache_constraints is not None and self._has_turn_scores:
-          comp_c = self._compress_constraints(pre_labels, n_c)
-          self._cache_constraints.fill(0.0)
-          if comp_c is not None:
-            self._cache_constraints[:n_c, :n_c] = comp_c
-          if self._last_cache_idx >= 0:
-            self._last_cache_idx = int(pre_labels[self._last_cache_idx])
-        self._cache_len = n_c
-        self.compression_labels = utils.chain_labels(
-            self.compression_labels, pre_labels)
-
-    # Deflicker.
-    if self.num_embeddings > 1:
-      if self.deflicker == Deflicker.OrderBased:
-        final_labels = utils.enforce_ordered_labels(
-            final_labels)
-      elif self.deflicker == Deflicker.Hungarian:
-        final_labels = match_labels(
-            final_labels, self.previous_output)
-
-    self.previous_output = final_labels
-    return final_labels
+    return self._run_full_clustering(
+        allow_compress=True, same_len_deflicker=False)
 
   def streaming_predict_sequence(
       self,
@@ -508,4 +625,6 @@ class MultiStageClusterer:
           if speaker_turn_scores is None
           else float(speaker_turn_scores[i]))
       labels = self.streaming_predict(embeddings[i], speaker_turn_score=score)
+    if self._needs_flush:
+      labels = self.flush()
     return labels

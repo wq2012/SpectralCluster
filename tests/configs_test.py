@@ -78,6 +78,7 @@ class PresetsAndNewConfigsTest(unittest.TestCase):
     for preset in (
         "diarization",
         "diarization_farfield",
+        "diarization_large",
         "diarization_constrained",
         "diarization_hard_constrained",
         "general",

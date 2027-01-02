@@ -136,7 +136,8 @@ class FallbackClusterer:
 def check_single_cluster(
     fallback_options: FallbackOptions,
     embeddings: typing.Optional[np.ndarray],
-    affinity: typing.Union[np.ndarray, sparse.spmatrix]) -> bool:
+    affinity: typing.Optional[
+        typing.Union[np.ndarray, sparse.spmatrix]]) -> bool:
   """Check whether this is only a single cluster.
 
   This function is only called when min_clusters==1.
@@ -144,12 +145,18 @@ def check_single_cluster(
   Args:
     fallback_options: an object of FallbackOptions
     embeddings: numpy array of shape (n_samples, n_features)
-    affinity: dense or sparse affinity matrix of shape (n_samples, n_samples)
+    affinity: dense or sparse affinity matrix of shape (n_samples, n_samples),
+      or None when single_cluster_condition is FallbackClusterer
 
   Returns:
     a boolean, where True means there is only a single cluster
   """
-  n = affinity.shape[0]
+  if affinity is not None:
+    n = affinity.shape[0]
+  elif embeddings is not None:
+    n = embeddings.shape[0]
+  else:
+    raise ValueError("Either embeddings or affinity must be provided")
   max_samples = fallback_options.single_cluster_max_samples
   sub_idx = None
   if max_samples is not None and n > max_samples:
@@ -165,6 +172,11 @@ def check_single_cluster(
     temp_clusterer = FallbackClusterer(fallback_options)
     temp_labels = temp_clusterer.predict(sub_emb)
     return bool(np.unique(temp_labels).size == 1)
+
+  if affinity is None:
+    raise ValueError(
+        "affinity must be provided for single_cluster_condition={}".format(
+            fallback_options.single_cluster_condition))
 
   # Materialize a dense affinity matrix (optionally subsampled) for
   # affinity-based single-cluster checks. For sparse k-NN affinities, compute

@@ -13,6 +13,7 @@ from spectralcluster import custom_distance_kmeans
 from spectralcluster import discretize
 from spectralcluster import fallback_clusterer
 from spectralcluster import laplacian
+from spectralcluster import nystrom
 from spectralcluster import refinement
 from spectralcluster import utils
 from spectralcluster import vbx
@@ -54,7 +55,8 @@ class SpectralClusterer:
       random_state: int = 0,
       alignment_cost_tol: float = 0.05,
       eigengap_reg: float = 0.02,
-      vbx_options: typing.Optional[vbx.VbxOptions] = None):
+      vbx_options: typing.Optional[vbx.VbxOptions] = None,
+      nystrom_options: typing.Optional[nystrom.NystromOptions] = None):
     """Constructor of the clusterer.
 
     Args:
@@ -102,6 +104,8 @@ class SpectralClusterer:
       vbx_options: optional ``VbxOptions`` enabling pure-NumPy Variational
         Bayes HMM speaker refinement (temporal smoothing and automatic speaker
         pruning, particularly effective for reverberant far-field audio)
+      nystrom_options: optional ``NystromOptions`` enabling O(N * m) Sparse
+        Landmark Spectral Clustering (LSC) when ``n_samples >= min_samples``
     """
     if min_clusters is not None and min_clusters < 1:
       raise ValueError("min_clusters must be >= 1")
@@ -136,6 +140,7 @@ class SpectralClusterer:
     self.alignment_cost_tol = alignment_cost_tol
     self.eigengap_reg = eigengap_reg
     self.vbx_options = vbx_options
+    self.nystrom_options = nystrom_options
     self.proba_: typing.Optional[np.ndarray] = None
     self.speaker_names_: typing.Optional[typing.Dict[int, str]] = None
 
@@ -150,6 +155,9 @@ class SpectralClusterer:
       - ``"diarization_farfield"``: Local-scaling sparse cosine SelfTuning +
         pure-NumPy Variational Bayes HMM (VBx) refinement for reverberant
         far-field audio (e.g., AMI SDM).
+      - ``"diarization_large"``: O(N * m) Sparse Landmark Spectral Clustering
+        (LSC / Nystrom) for multi-hour audio or large-scale corpora
+        (N >= 2,500), falling back to exact sparse vMF on smaller inputs.
       - ``"diarization_constrained"``: Soft-constrained diarization via sparse
         smooth affinity integration (robust to noisy neural turn detectors).
       - ``"diarization_hard_constrained"``: Hard-constrained diarization with
@@ -962,11 +970,121 @@ class SpectralClusterer:
       return self._reduce_size_and_predict(
           embeddings, sample_weight=sample_weight)
 
+    # Use O(N * m) Sparse Landmark Spectral Clustering on large inputs when
+    # configured (and no pairwise constraints / AutoTune grid search apply).
+    if (self.nystrom_options is not None and
+        num_embeddings >= self.nystrom_options.min_samples and
+        constraint_matrix is None and
+        self.autotune is None):
+      return self._predict_nystrom(embeddings, sample_weight=sample_weight)
+
     # Compute affinity matrix.
     affinity = self.affinity_function(embeddings)
 
     return self._predict_affinity_core(
         affinity, constraint_matrix, embeddings, sample_weight, c_opts)
+
+  def _predict_nystrom(
+      self,
+      embeddings: np.ndarray,
+      sample_weight: typing.Optional[np.ndarray] = None) -> np.ndarray:
+    """Run O(N * m) Sparse Landmark Spectral Clustering (LSC)."""
+    num_embeddings = embeddings.shape[0]
+    self.best_p_percentile_ = None
+    self.max_eigengap_ = None
+    self.proba_ = None
+
+    if (self.min_clusters == 1 and
+        self.fallback_options.single_cluster_condition ==
+        fallback_clusterer.SingleClusterCondition.FallbackClusterer):
+      if fallback_clusterer.check_single_cluster(
+              self.fallback_options, embeddings, None):
+        self.labels_ = np.zeros(num_embeddings, dtype=int)
+        self.n_clusters_ = 1
+        return self.labels_
+
+    n_comp = max(
+        (self.max_clusters or 15) + 1,
+        (self.min_clusters or 1),
+        16)
+    eigenvalues, eigenvectors = nystrom.landmark_spectral_embedding(
+        embeddings,
+        options=self.nystrom_options,
+        n_components=n_comp,
+        sample_weight=sample_weight)
+
+    if self.eigengap_type == EigenGapType.AlignmentCost:
+      n_clusters, max_delta_norm = discretize.select_n_clusters_by_alignment(
+          eigenvectors,
+          min_clusters=(self.min_clusters or 2),
+          max_clusters=self.max_clusters,
+          tol=self.alignment_cost_tol)
+    else:
+      n_clusters, max_delta_norm = utils.compute_number_of_clusters(
+          eigenvalues,
+          max_clusters=self.max_clusters,
+          eigengap_type=self.eigengap_type,
+          descend=False,
+          max_eigenvalue=1.0,
+          eigengap_reg=self.eigengap_reg,
+          min_clusters=(self.min_clusters or 2))
+    self.max_eigengap_ = float(max_delta_norm)
+
+    if self.min_clusters is not None:
+      n_clusters = max(n_clusters, self.min_clusters)
+    if self.max_clusters is not None:
+      n_clusters = min(n_clusters, self.max_clusters)
+    n_clusters = max(1, min(n_clusters, eigenvectors.shape[1]))
+
+    if n_clusters == 1:
+      labels = np.zeros(num_embeddings, dtype=int)
+      self.labels_ = labels
+      self.n_clusters_ = 1
+      return labels
+
+    if self.vbx_options is not None and num_embeddings >= 3:
+      is_fixed_k = (
+          self.min_clusters is not None and
+          self.max_clusters is not None and
+          self.min_clusters == self.max_clusters)
+      if is_fixed_k or self.vbx_options.init_overcluster == 0:
+        k_vbx_init = n_clusters
+      else:
+        k_cap = eigenvectors.shape[1]
+        k_target = min(
+            self.vbx_options.init_overcluster,
+            max(2, num_embeddings // 15))
+        k_vbx_init = max(1, min(max(n_clusters, min(k_cap, k_target)), k_cap))
+      vbx_spec = eigenvectors[:, :k_vbx_init]
+      if self.row_wise_renorm:
+        rows_norm = np.linalg.norm(vbx_spec, axis=1, ord=2)
+        vbx_spec = vbx_spec / np.reshape(
+            np.maximum(rows_norm, utils.EPS), (num_embeddings, 1))
+      init_labels = self._run_post_eigen(vbx_spec, k_vbx_init)
+      min_k_vbx = (
+          int(self.min_clusters)
+          if (is_fixed_k and self.min_clusters is not None)
+          else max(1, self.min_clusters or 1))
+      labels, proba = vbx.vbx_refine_with_proba(
+          embeddings,
+          init_labels,
+          options=self.vbx_options,
+          sample_weight=sample_weight,
+          min_clusters=min_k_vbx)
+      self.labels_ = labels
+      self.n_clusters_ = int(np.unique(labels).size)
+      self.proba_ = proba
+      return labels
+
+    spectral_embeddings = eigenvectors[:, :n_clusters]
+    if self.row_wise_renorm:
+      rows_norm = np.linalg.norm(spectral_embeddings, axis=1, ord=2)
+      spectral_embeddings = spectral_embeddings / np.reshape(
+          np.maximum(rows_norm, utils.EPS), (num_embeddings, 1))
+    labels = self._run_post_eigen(spectral_embeddings, n_clusters)
+    self.labels_ = labels
+    self.n_clusters_ = int(n_clusters)
+    return labels
 
   def fit(
       self,

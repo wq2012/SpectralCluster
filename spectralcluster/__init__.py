@@ -10,6 +10,7 @@ from . import fallback_clusterer
 from . import laplacian
 from . import multi_stage_clusterer
 from . import naive_clusterer
+from . import nystrom
 from . import refinement
 from . import spectral_clusterer
 from . import utils
@@ -45,6 +46,9 @@ PreClustererType = multi_stage_clusterer.PreClustererType
 weighted_ward_compress = multi_stage_clusterer.weighted_ward_compress
 
 NaiveClusterer = naive_clusterer.NaiveClusterer
+
+NystromOptions = nystrom.NystromOptions
+landmark_spectral_embedding = nystrom.landmark_spectral_embedding
 
 RefinementName = refinement.RefinementName
 RefinementOptions = refinement.RefinementOptions
@@ -83,6 +87,7 @@ __all__ = [
     "MultiStageClusterer",
     "NME2019_REFINEMENT_SEQUENCE",
     "NaiveClusterer",
+    "NystromOptions",
     "PreClustererType",
     "RefinementName",
     "RefinementOptions",
@@ -100,8 +105,10 @@ __all__ = [
     "discretize",
     "fallback_clusterer",
     "laplacian",
+    "landmark_spectral_embedding",
     "multi_stage_clusterer",
     "naive_clusterer",
+    "nystrom",
     "refinement",
     "run_cluster_qr",
     "run_discretize",

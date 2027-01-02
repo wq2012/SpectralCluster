@@ -133,6 +133,69 @@ class TestAffinityFunctions(unittest.TestCase):
     with self.assertRaises(ValueError):
       affinity.compute_vmf_affinity(self.x, min_neighbors=0)
 
+  def test_pluggable_neighbors_fn_hook(self):
+    from sklearn import neighbors as sk_neighbors
+
+    def _sklearn_cos_with_self(emb, k):
+      nn = sk_neighbors.NearestNeighbors(n_neighbors=k, metric="cosine")
+      nn.fit(emb)
+      return nn.kneighbors(emb)
+
+    def _sklearn_cos_no_self(emb, k):
+      nn = sk_neighbors.NearestNeighbors(
+          n_neighbors=min(k + 1, emb.shape[0]), metric="cosine")
+      nn.fit(emb)
+      d, idx = nn.kneighbors(emb)
+      return d[:, 1:], idx[:, 1:]
+
+    # Exact parity on compute_self_tuning_affinity & compute_knn_affinity.
+    st_ref = affinity.compute_self_tuning_affinity(
+        self.x, n_neighbors=8, local_scale_k=4, metric="cosine",
+        sparse_output=False)
+    st_hook = affinity.compute_self_tuning_affinity(
+        self.x, n_neighbors=8, local_scale_k=4, metric="cosine",
+        sparse_output=False, neighbors_fn=_sklearn_cos_with_self)
+    st_noself = affinity.compute_self_tuning_affinity(
+        self.x, n_neighbors=8, local_scale_k=4, metric="cosine",
+        sparse_output=False, neighbors_fn=_sklearn_cos_no_self)
+    np.testing.assert_allclose(st_ref, st_hook, atol=1e-12)
+    np.testing.assert_allclose(st_ref, st_noself, atol=1e-12)
+
+    knn_ref = affinity.compute_knn_affinity(
+        self.x, n_neighbors=6, metric="cosine", sparse_output=False)
+    knn_hook = affinity.compute_knn_affinity(
+        self.x, n_neighbors=6, metric="cosine", sparse_output=False,
+        neighbors_fn=_sklearn_cos_with_self)
+    np.testing.assert_allclose(knn_ref, knn_hook, atol=1e-12)
+
+    vmf_ref = affinity.compute_vmf_affinity(
+        self.x, temperature=0.09, n_neighbors=8, adaptive_neighbors=False,
+        sparse_output=False)
+    vmf_hook = affinity.compute_vmf_affinity(
+        self.x, temperature=0.09, n_neighbors=8, adaptive_neighbors=False,
+        sparse_output=False, neighbors_fn=_sklearn_cos_with_self)
+    np.testing.assert_allclose(vmf_ref, vmf_hook, atol=1e-12)
+
+    # Self-loop at non-zero column is also stripped cleanly.
+    def _unsorted_with_self(emb, k):
+      d, idx = _sklearn_cos_with_self(emb, k)
+      return d[:, ::-1], idx[:, ::-1]
+
+    vmf_unsorted = affinity.compute_vmf_affinity(
+        self.x, temperature=0.09, n_neighbors=8, adaptive_neighbors=False,
+        sparse_output=False, neighbors_fn=_unsorted_with_self)
+    np.testing.assert_allclose(vmf_ref, vmf_unsorted, atol=1e-12)
+
+    # Invalid neighbors_fn return shapes raise ValueError.
+    with self.assertRaises(ValueError):
+      affinity.compute_vmf_affinity(
+          self.x, neighbors_fn=lambda emb, k: (np.zeros(emb.shape[0]),
+                                               np.zeros(emb.shape[0])))
+    with self.assertRaises(ValueError):
+      affinity.compute_vmf_affinity(
+          self.x, neighbors_fn=lambda emb, k: (np.zeros((2, 2)),
+                                               np.zeros((2, 2), dtype=int)))
+
 
 if __name__ == "__main__":
   unittest.main()

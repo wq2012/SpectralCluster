@@ -9,6 +9,7 @@ from spectralcluster import discretize
 from spectralcluster import fallback_clusterer
 from spectralcluster import laplacian
 from spectralcluster import multi_stage_clusterer
+from spectralcluster import nystrom
 from spectralcluster import refinement
 from spectralcluster import spectral_clusterer
 from spectralcluster import utils
@@ -31,6 +32,7 @@ ThresholdType = refinement.ThresholdType
 SymmetrizeType = refinement.SymmetrizeType
 LaplacianType = laplacian.LaplacianType
 SpectralClusterer = spectral_clusterer.SpectralClusterer
+NystromOptions = nystrom.NystromOptions
 VbxOptions = vbx.VbxOptions
 
 # Configurations that are closest to the ICASSP2018 paper
@@ -289,6 +291,24 @@ def make_clusterer(preset: str = "diarization", **overrides) -> (
         post_eigen_cluster_function=discretize.run_cluster_qr,
         custom_dist="cosine",
         vbx_options=copy.copy(farfield_vbx_options))
+  elif key == "diarization_large":
+    kwargs = dict(
+        min_clusters=1,
+        max_clusters=15,
+        fallback_options=copy.copy(diarization_fallback_options),
+        laplacian_type=LaplacianType.GraphCut,
+        eigengap_type=EigenGapType.RegularizedRatio,
+        eigengap_reg=0.02,
+        row_wise_renorm=True,
+        affinity_function=diarization_affinity_function,
+        post_eigen_cluster_function=discretize.run_cluster_qr,
+        custom_dist="cosine",
+        nystrom_options=NystromOptions(
+            n_landmarks=250,
+            n_anchor_neighbors=12,
+            temperature=0.10,
+            min_samples=2500,
+            metric="cosine"))
   elif key == "general":
     kwargs = dict(
         min_clusters=2,
@@ -330,9 +350,9 @@ def make_clusterer(preset: str = "diarization", **overrides) -> (
   else:
     raise ValueError(
         "Unknown preset '{}'. Choose from: 'diarization', "
-        "'diarization_farfield', 'diarization_constrained', "
-        "'diarization_hard_constrained', 'general', 'icassp2018', "
-        "'turntodiarize', 'nme2019'.".format(preset))
+        "'diarization_farfield', 'diarization_large', "
+        "'diarization_constrained', 'diarization_hard_constrained', "
+        "'general', 'icassp2018', 'turntodiarize', 'nme2019'.".format(preset))
   kwargs.update(overrides)
   return SpectralClusterer(**kwargs)
 
