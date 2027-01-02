@@ -286,6 +286,71 @@ class TestMultiStageClusterer(unittest.TestCase):
       multi_stage_clusterer.MultiStageClusterer(
           main_clusterer=main, L=5, U1=10, U2=10)
 
+  def test_constrained_streaming_and_weighted_compression(self):
+    # Test Stage 0 single-speaker shortcut, streaming turn constraints,
+    # weighted dynamic compression, and streaming_predict_sequence.
+    from spectralcluster import constraint
+    from spectralcluster import laplacian
+    ref_opts = refinement.RefinementOptions(
+        p_percentile=0.6,
+        thresholding_type=refinement.ThresholdType.Percentile,
+        thresholding_with_binarization=True,
+        thresholding_preserve_diagonal=True,
+        symmetrize_type=refinement.SymmetrizeType.Average,
+        refinement_sequence=configs.TURNTODIARIZE_REFINEMENT_SEQUENCE)
+    c_opts = constraint.ConstraintOptions(
+        constraint_name=constraint.ConstraintName.ConstraintPropagation,
+        apply_before_refinement=True,
+        constraint_propagation_alpha=0.4)
+    main = spectral_clusterer.SpectralClusterer(
+        min_clusters=2,
+        max_clusters=2,
+        refinement_options=ref_opts,
+        constraint_options=c_opts,
+        laplacian_type=laplacian.LaplacianType.GraphCut,
+        row_wise_renorm=True)
+
+    # Stage 0 shortcut: no turn score > threshold -> single speaker.
+    ms_stage0 = multi_stage_clusterer.MultiStageClusterer(
+        main_clusterer=main,
+        L=2,
+        U1=6,
+        U2=10,
+        constraint_threshold=1.0,
+        turn_only_single_speaker=True)
+    x_short = np.array([
+        [1.0, 0.0],
+        [0.0, 1.0],
+        [1.0, 0.0],
+    ])
+    labels_s0 = ms_stage0.streaming_predict_sequence(
+        x_short, speaker_turn_scores=[0.0, 0.0, 0.5])
+    np.testing.assert_equal(np.zeros(3, dtype=int), labels_s0)
+
+    # Constrained streaming across fallback -> main -> pre -> compression.
+    ms = multi_stage_clusterer.MultiStageClusterer(
+        main_clusterer=main,
+        L=2,
+        U1=5,
+        U2=8,
+        deflicker=multi_stage_clusterer.Deflicker.Hungarian,
+        weighted_compression=True,
+        constraint_threshold=1.0)
+    rng = np.random.default_rng(0)
+    base = np.array([[1.0, 0.0]] * 6 + [[0.0, 1.0]] * 6)
+    embs = base + 0.05 * rng.normal(size=base.shape)
+    scores = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    labels = utils.enforce_ordered_labels(
+        ms.streaming_predict_sequence(embs, speaker_turn_scores=scores))
+    expected = np.array([0] * 6 + [1] * 6)
+    np.testing.assert_equal(expected, labels)
+
+    # Negative turn score and length mismatch raise ValueError.
+    with self.assertRaises(ValueError):
+      ms.streaming_predict(np.array([1.0, 0.0]), speaker_turn_score=-1.0)
+    with self.assertRaises(ValueError):
+      ms.streaming_predict_sequence(embs, speaker_turn_scores=[0.0])
+
 
 if __name__ == "__main__":
   unittest.main()

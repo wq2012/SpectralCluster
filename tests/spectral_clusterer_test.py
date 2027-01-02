@@ -829,6 +829,38 @@ class TestSpectralClusterer(unittest.TestCase):
     with self.assertRaises(ValueError):
       spectral_clusterer.SpectralClusterer(min_clusters=5, max_clusters=2)
 
+  def test_random_walk_symmetric_fast_path_and_autotune_presort(self):
+    rng = np.random.default_rng(1)
+    centers = np.eye(3)
+    y = np.repeat(np.arange(3), 50)
+    x = centers[y] + 0.1 * rng.normal(size=(150, 3))
+    ref_opts = refinement.RefinementOptions(
+        gaussian_blur_sigma=0.5,
+        thresholding_type=ThresholdType.Percentile,
+        thresholding_with_binarization=True,
+        thresholding_preserve_diagonal=True,
+        symmetrize_type=SymmetrizeType.Average,
+        refinement_sequence=[
+            RefinementName.CropDiagonal,
+            RefinementName.GaussianBlur,
+            RefinementName.RowWiseThreshold,
+            RefinementName.Symmetrize,
+        ])
+    at = autotune.AutoTune(
+        p_percentile_min=0.5,
+        p_percentile_max=0.9,
+        init_search_step=0.1,
+        search_level=1)
+    clusterer = spectral_clusterer.SpectralClusterer(
+        min_clusters=2,
+        max_clusters=5,
+        refinement_options=ref_opts,
+        autotune=at,
+        laplacian_type=LaplacianType.RandomWalk,
+        row_wise_renorm=True)
+    labels = utils.enforce_ordered_labels(clusterer.predict(x))
+    np.testing.assert_equal(y, labels)
+
 
 if __name__ == "__main__":
   unittest.main()

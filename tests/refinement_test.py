@@ -69,6 +69,27 @@ class TestRowWiseThreshold(unittest.TestCase):
     expected = np.array([[1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0]])
     np.testing.assert_allclose(expected, adjusted_matrix, atol=0.001)
 
+  def test_refine_with_sorted_rows_exact_parity(self):
+    rng = np.random.default_rng(7)
+    matrix = rng.uniform(0.0, 1.0, size=(25, 25))
+    for preserve_diag in (False, True):
+      for binarize in (False, True):
+        work = np.copy(matrix)
+        if preserve_diag:
+          np.fill_diagonal(work, 0.0)
+        sorted_rows = np.sort(work, axis=1)
+        for p in (0.4, 0.65, 0.87, 0.95):
+          op = refinement.RowWiseThreshold(
+              p_percentile=p,
+              thresholding_soft_multiplier=0.01,
+              thresholding_type=ThresholdType.Percentile,
+              thresholding_with_binarization=binarize,
+              thresholding_preserve_diagonal=preserve_diag)
+          np.testing.assert_allclose(
+              op.refine(matrix),
+              op.refine_with_sorted_rows(matrix, sorted_rows),
+              atol=1e-12)
+
 
 class TestSymmetrize(unittest.TestCase):
   """Tests for the Symmetrize class."""

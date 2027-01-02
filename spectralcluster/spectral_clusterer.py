@@ -120,7 +120,10 @@ class SpectralClusterer:
       self,
       affinity: np.ndarray,
       constraint_matrix: typing.Optional[np.ndarray] = None,
-      p_percentile_override: typing.Optional[float] = None) -> (
+      p_percentile_override: typing.Optional[float] = None,
+      refinement_sequence_override: typing.Optional[
+          typing.Sequence[RefinementName]] = None,
+      precomputed_sorted_rows: typing.Optional[np.ndarray] = None) -> (
           typing.Tuple[np.ndarray, int, float]):
     """Perform eigen decomposition and estimate the number of clusters.
 
@@ -134,28 +137,45 @@ class SpectralClusterer:
         constraint matrix with prior information
       p_percentile_override: optional p_percentile override used during
         AutoTune search without mutating refinement_options mid-search
+      refinement_sequence_override: optional sub-sequence of refinement steps
+        (used when AutoTune caches pre-threshold refinement steps)
+      precomputed_sorted_rows: optional pre-sorted row matrix for fast
+        Percentile thresholding during AutoTune
 
     Returns:
       eigenvectors: sorted eigenvectors. numpy array of shape
-      (n_samples, n_samples)
+      (n_samples, K) where K <= n_samples
       n_clusters: number of clusters as an integer
       max_delta_norm: normalized maximum eigen gap
     """
     # Perform refinement operations on the affinity matrix.
-    if self.refinement_options.refinement_sequence:
-      for refinement_name in self.refinement_options.refinement_sequence:
+    seq = (
+        refinement_sequence_override
+        if refinement_sequence_override is not None
+        else self.refinement_options.refinement_sequence)
+    if seq:
+      used_sorted = False
+      for refinement_name in seq:
         if (p_percentile_override is not None and
             refinement_name == RefinementName.RowWiseThreshold):
-          refinement_operator = refinement.RowWiseThreshold(
+          thresh_op = refinement.RowWiseThreshold(
               p_percentile_override,
               self.refinement_options.thresholding_soft_multiplier,
               self.refinement_options.thresholding_type,
               self.refinement_options.thresholding_with_binarization,
               self.refinement_options.thresholding_preserve_diagonal)
+          if (precomputed_sorted_rows is not None and not used_sorted and
+              self.refinement_options.thresholding_type ==
+              refinement.ThresholdType.Percentile):
+            affinity = thresh_op.refine_with_sorted_rows(
+                affinity, precomputed_sorted_rows)
+            used_sorted = True
+          else:
+            affinity = thresh_op.refine(affinity)
         else:
           refinement_operator = self.refinement_options.get_refinement_operator(
               refinement_name)
-        affinity = refinement_operator.refine(affinity)
+          affinity = refinement_operator.refine(affinity)
 
     if (self.constraint_options and
         not self.constraint_options.apply_before_refinement and
@@ -164,9 +184,17 @@ class SpectralClusterer:
       affinity = self.constraint_options.constraint_operator.adjust_affinity(
           affinity, constraint_matrix)
 
+    max_eigenvectors = None
+    if (self.max_clusters is not None and
+        affinity.shape[0] >= utils._TRUNCATED_MIN_N):
+      max_eigenvectors = max(
+          self.max_clusters + 1,
+          (self.min_clusters or 1))
+
     if not self.laplacian_type or self.laplacian_type == LaplacianType.Affinity:
       # Perform eigen decomposition.
-      (eigenvalues, eigenvectors) = utils.compute_sorted_eigenvectors(affinity)
+      (eigenvalues, eigenvectors) = utils.compute_sorted_eigenvectors(
+          affinity, descend=True, max_eigenvectors=max_eigenvectors)
       # Get number of clusters.
       n_clusters, max_delta_norm = utils.compute_number_of_clusters(
           eigenvalues,
@@ -175,19 +203,45 @@ class SpectralClusterer:
           eigengap_type=self.eigengap_type,
           descend=True)
     else:
-      # Compute Laplacian matrix
-      laplacian_norm = laplacian.compute_laplacian(
-          affinity, laplacian_type=self.laplacian_type)
-      # Perform eigen decomposition. Eigen values are sorted in an ascending
-      # order
+      # Fast symmetric reduction for RandomWalk Laplacian when affinity is
+      # real symmetric with strictly positive degrees: L_rw u = lambda u <=>
+      # L_sym (D^{1/2} u) = lambda (D^{1/2} u).
+      use_sym_rw = False
+      inv_sqrt_deg = None
+      if (self.laplacian_type == LaplacianType.RandomWalk and
+          np.isrealobj(affinity) and
+          np.all(np.isfinite(affinity)) and
+          np.allclose(affinity, affinity.T)):
+        deg = np.sum(affinity, axis=1)
+        if np.all(deg > 1e-6):
+          use_sym_rw = True
+          inv_sqrt_deg = 1.0 / np.sqrt(deg)
+          laplacian_norm = laplacian.compute_laplacian(
+              affinity, laplacian_type=LaplacianType.GraphCut)
+        else:
+          laplacian_norm = laplacian.compute_laplacian(
+              affinity, laplacian_type=self.laplacian_type)
+      else:
+        laplacian_norm = laplacian.compute_laplacian(
+            affinity, laplacian_type=self.laplacian_type)
+      # Perform eigen decomposition. Eigen values are sorted in ascending order.
       (eigenvalues, eigenvectors) = utils.compute_sorted_eigenvectors(
-          laplacian_norm, descend=False)
+          laplacian_norm, descend=False, max_eigenvectors=max_eigenvectors)
+      if use_sym_rw and inv_sqrt_deg is not None:
+        eigenvectors = inv_sqrt_deg[:, None] * eigenvectors
+        col_norms = np.linalg.norm(eigenvectors, axis=0, keepdims=True)
+        eigenvectors = eigenvectors / np.maximum(col_norms, utils.EPS)
+      max_ev = None
+      if (self.eigengap_type == EigenGapType.NormalizedDiff and
+          eigenvalues.shape[0] < laplacian_norm.shape[0]):
+        max_ev = utils.compute_max_eigenvalue(laplacian_norm)
       # Get number of clusters. Eigen values are sorted in an ascending order
       n_clusters, max_delta_norm = utils.compute_number_of_clusters(
           eigenvalues,
           max_clusters=self.max_clusters,
           eigengap_type=self.eigengap_type,
-          descend=False)
+          descend=False,
+          max_eigenvalue=max_ev)
     return eigenvectors, n_clusters, max_delta_norm
 
   def _reduce_size_and_predict(self, embeddings: np.ndarray) -> np.ndarray:
@@ -283,14 +337,34 @@ class SpectralClusterer:
             "AutoTune is only effective when the refinement sequence "
             "contains RowWiseThreshold")
 
+      # Pre-compute refinement steps before RowWiseThreshold once, and
+      # pre-sort rows once when Percentile thresholding is used.
+      full_seq = list(self.refinement_options.refinement_sequence)
+      thresh_idx = full_seq.index(RefinementName.RowWiseThreshold)
+      pre_affinity = affinity
+      for refinement_name in full_seq[:thresh_idx]:
+        refinement_operator = self.refinement_options.get_refinement_operator(
+            refinement_name)
+        pre_affinity = refinement_operator.refine(pre_affinity)
+      post_seq = full_seq[thresh_idx:]
+      precomputed_sorted = None
+      if (self.refinement_options.thresholding_type ==
+          refinement.ThresholdType.Percentile):
+        work = np.copy(pre_affinity)
+        if self.refinement_options.thresholding_preserve_diagonal:
+          np.fill_diagonal(work, 0.0)
+        precomputed_sorted = np.sort(work, axis=1)
+
       def p_percentile_to_ratio(p_percentile: float) -> (
           typing.Tuple[float, np.ndarray, int]):
         """Compute the `ratio` given a `p_percentile` value."""
         (eigenvectors, n_clusters,
          max_delta_norm) = self._compute_eigenvectors_ncluster(
-             affinity,
+             pre_affinity,
              constraint_matrix,
-             p_percentile_override=p_percentile)
+             p_percentile_override=p_percentile,
+             refinement_sequence_override=post_seq,
+             precomputed_sorted_rows=precomputed_sorted)
         denom = max(float(max_delta_norm), utils.EPS)
         if self.autotune.proxy == AutoTuneProxy.PercentileSqrtOverNME:
           ratio = np.sqrt(1 - p_percentile) / denom

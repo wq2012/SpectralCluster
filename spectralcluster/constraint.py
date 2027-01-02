@@ -3,6 +3,7 @@ import abc
 from dataclasses import dataclass
 import enum
 import numpy as np
+from scipy import linalg
 import typing
 
 EPS = 1e-10
@@ -177,6 +178,8 @@ class ConstraintPropagation(ConstraintOperation):
                       constraint_matrix: np.ndarray) -> np.ndarray:
     """Adjust the affinity matrix with constraints."""
     self.check_input(affinity, constraint_matrix)
+    if not np.any(constraint_matrix):
+      return np.copy(affinity).astype(float)
     propagation_affinity = np.copy(affinity).astype(float)
     if self.normalize:
       np.fill_diagonal(propagation_affinity, 0.0)
@@ -187,14 +190,32 @@ class ConstraintPropagation(ConstraintOperation):
         degree_norm[:, None] * propagation_affinity * degree_norm[None, :])
     # The closed form of the final converged constraint matrix is:
     # (1-alpha)^2 * (I-alpha*affinity_norm)^(-1) * constraint_matrix *
-    # (I-alpha*affinity_norm)^(-1). We save (I-alpha*affinity_norm)^(-1) as a
-    # `temp_value` for readability
-    temp_value = np.linalg.inv(
-        np.eye(affinity.shape[0]) - self.alpha * affinity_norm)
+    # (I-alpha*affinity_norm)^(-1). Use Cholesky when SPD for speed and
+    # numerical stability, falling back to LU solve otherwise.
+    n = affinity.shape[0]
+    mat = -self.alpha * affinity_norm
+    mat[np.diag_indices(n)] += 1.0
+    rhs = np.asarray(constraint_matrix, dtype=float)
+    scale = (1.0 - self.alpha) ** 2
+    solved = False
+    if np.allclose(affinity_norm, affinity_norm.T):
+      try:
+        cho = linalg.cho_factor(mat, check_finite=False)
+        tmp = linalg.cho_solve(cho, rhs, check_finite=False)
+        final_constraint_matrix = scale * linalg.cho_solve(
+            cho, tmp.T, check_finite=False).T
+        solved = True
+      except linalg.LinAlgError:
+        solved = False
+    if not solved:
+      lu = linalg.lu_factor(mat, check_finite=False)
+      tmp = linalg.lu_solve(lu, rhs, check_finite=False)
+      # For normalize=True: M^{-1} Z M^{-T} -> solve M X = tmp^T (trans=0).
+      # For normalize=False: M^{-1} Z M^{-1} -> solve M^T X = tmp^T (trans=1).
+      trans = 0 if self.normalize else 1
+      final_constraint_matrix = scale * linalg.lu_solve(
+          lu, tmp.T, trans=trans, check_finite=False).T
     if self.normalize:
-      final_constraint_matrix = (
-          1 - self.alpha)**2 * temp_value.dot(
-              constraint_matrix).dot(temp_value.T)
       max_abs = np.max(np.abs(final_constraint_matrix))
       if max_abs > EPS:
         final_constraint_matrix = final_constraint_matrix / max_abs
@@ -205,18 +226,11 @@ class ConstraintPropagation(ConstraintOperation):
           constraint_matrix,
           final_constraint_matrix)
       final_constraint_matrix = np.clip(final_constraint_matrix, -1.0, 1.0)
-    else:
-      final_constraint_matrix = (
-          1 - self.alpha)**2 * temp_value.dot(constraint_matrix).dot(temp_value)
-    # `is_positive` is a mask matrix where values of the final_constraint_matrix
-    # are positive. The affinity matrix is adjusted by the final constraint
-    # matrix using equation (4) in reference paper [1]
-    is_positive = final_constraint_matrix > 0
-    affinity1 = 1 - (1 - final_constraint_matrix * is_positive) * (
-        1 - affinity * is_positive)
-    affinity2 = (1 + final_constraint_matrix * np.invert(is_positive)) * (
-        affinity * np.invert(is_positive))
-    adjusted_affinity = affinity1 + affinity2
+    # Adjust the affinity matrix using equation (4) in reference paper [1].
+    adjusted_affinity = np.where(
+        final_constraint_matrix > 0,
+        1.0 - (1.0 - final_constraint_matrix) * (1.0 - affinity),
+        (1.0 + final_constraint_matrix) * affinity)
     if self.normalize:
       adjusted_affinity = np.clip(adjusted_affinity, 0.0, 1.0)
       np.fill_diagonal(adjusted_affinity, np.diag(affinity))
