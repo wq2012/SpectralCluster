@@ -32,6 +32,10 @@ def run_kmeans(spectral_embeddings: np.ndarray,
   Returns:
     labels: predicted clustering labels of all samples
   """
+  if spectral_embeddings.shape[0] == 0:
+    return np.array([], dtype=int)
+  if n_clusters <= 1:
+    return np.zeros(spectral_embeddings.shape[0], dtype=int)
   if not custom_dist:  # Scikit-learn KMeans
     kmeans_clusterer = KMeans(
         n_clusters=n_clusters, init="k-means++", max_iter=max_iter,
@@ -103,12 +107,18 @@ class CustomKMeans:
       ValueError: if input observations have wrong shape
     """
     n_samples, n_features = embeddings.shape
+    if self.n_clusters is None or self.n_clusters <= 0:
+      raise ValueError("n_clusters must be a positive integer")
     if self.max_iter <= 0:
       raise ValueError("Number of iterations should be a positive number,"
                        " got %d instead" % self.max_iter)
     if n_samples < self.n_clusters:
       raise ValueError("n_samples=%d should be >= n_clusters=%d" %
                        (n_samples, self.n_clusters))
+    if self.n_clusters == 1:
+      if self.centroids is None:
+        self.centroids = np.mean(embeddings, axis=0, keepdims=True)
+      return np.zeros(n_samples, dtype=int)
     if self.centroids is None:
       self._init_centroids(embeddings)
     n_centroids, c_n_features = self.centroids.shape
@@ -129,6 +139,9 @@ class CustomKMeans:
       # corresponding to the nearest centroid
       dist_to_all_centroids = distance.cdist(
           embeddings, self.centroids, metric=self.custom_dist)
+      if np.isnan(dist_to_all_centroids).any():
+        dist_to_all_centroids = np.nan_to_num(
+            dist_to_all_centroids, nan=1.0, posinf=1e6, neginf=0.0)
       labels = dist_to_all_centroids.argmin(axis=1)
       distances = dist_to_all_centroids[sample_ids, labels]
       mean_distance = np.mean(distances)

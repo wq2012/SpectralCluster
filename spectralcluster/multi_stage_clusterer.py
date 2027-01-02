@@ -70,6 +70,12 @@ class MultiStageClusterer:
       U2: int = 600,
       deflicker: Deflicker = Deflicker.NoDeflicker
   ):
+    if L < 0:
+      raise ValueError("L must be >= 0")
+    if U1 < max(1, L):
+      raise ValueError("U1 must be >= max(1, L)")
+    if U2 <= U1:
+      raise ValueError("U2 must be > U1")
     self.deflicker = deflicker
 
     # Main clusterer.

@@ -111,7 +111,11 @@ def compute_number_of_clusters(eigenvalues: np.ndarray,
   """
   if not isinstance(eigengap_type, EigenGapType):
     raise TypeError("eigengap_type must be a EigenGapType")
-  max_delta = 0
+  if len(eigenvalues) == 0:
+    return 0, 0.0
+  if len(eigenvalues) == 1:
+    return 1, 0.0
+  max_delta = 0.0
   max_delta_index = 0
   range_end = len(eigenvalues)
   if max_clusters and max_clusters + 1 < range_end:
@@ -162,6 +166,8 @@ def enforce_ordered_labels(labels: np.ndarray) -> np.ndarray:
     new_labels: an array of integers, where it starts with 0 and smaller
       labels always appear first
   """
+  if labels.size == 0:
+    return labels.copy()
   new_labels = labels.copy()
   max_label = -1
   label_map = {}

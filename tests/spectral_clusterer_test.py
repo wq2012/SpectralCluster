@@ -775,6 +775,60 @@ class TestSpectralClusterer(unittest.TestCase):
           clusterer.predict(matrix, constraint_matrix))
       np.testing.assert_equal(np.array([0, 0, 1, 1, 1, 1]), labels)
 
+  def test_degenerate_and_small_inputs(self):
+    clusterer = spectral_clusterer.SpectralClusterer(
+        min_clusters=1,
+        max_clusters=4,
+        laplacian_type=LaplacianType.GraphCut,
+        refinement_options=refinement.RefinementOptions(
+            thresholding_type=ThresholdType.Percentile,
+            refinement_sequence=[RefinementName.RowWiseThreshold]),
+        autotune=autotune.AutoTune(
+            p_percentile_min=0.5,
+            p_percentile_max=0.9,
+            init_search_step=0.1,
+            search_level=1))
+
+    # Empty input.
+    np.testing.assert_equal(
+        np.array([], dtype=int), clusterer.predict(np.zeros((0, 4))))
+    np.testing.assert_equal(
+        np.array([], dtype=int),
+        clusterer.predict_with_affinity(np.zeros((0, 0))))
+
+    # Single sample.
+    np.testing.assert_equal(
+        np.array([0], dtype=int), clusterer.predict(np.array([[1.0, 0.0]])))
+    np.testing.assert_equal(
+        np.array([0], dtype=int),
+        clusterer.predict_with_affinity(np.array([[1.0]])))
+
+    # Two samples with AffinityGmmBic and Laplacian should not crash.
+    labels_2 = clusterer.predict(np.array([[1.0, 0.0], [0.0, 1.0]]))
+    self.assertEqual((2,), labels_2.shape)
+
+    # Identical embeddings (degenerate zero eigengap) should not crash.
+    identical = np.ones((6, 4))
+    labels_id = clusterer.predict(identical)
+    self.assertEqual((6,), labels_id.shape)
+
+    # Fixed single cluster.
+    one_clusterer = spectral_clusterer.SpectralClusterer(
+        min_clusters=1,
+        max_clusters=1,
+        laplacian_type=LaplacianType.GraphCut)
+    np.testing.assert_equal(
+        np.zeros(4, dtype=int),
+        one_clusterer.predict(np.eye(4)))
+
+    # Invalid min/max clusters.
+    with self.assertRaises(ValueError):
+      spectral_clusterer.SpectralClusterer(min_clusters=0)
+    with self.assertRaises(ValueError):
+      spectral_clusterer.SpectralClusterer(max_clusters=0)
+    with self.assertRaises(ValueError):
+      spectral_clusterer.SpectralClusterer(min_clusters=5, max_clusters=2)
+
 
 if __name__ == "__main__":
   unittest.main()

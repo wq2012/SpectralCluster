@@ -47,6 +47,15 @@ class AutoTune:
       search_level: hierarchical search level for auto-tuning
       proxy: which proxy to minimize for auto-tuning
     """
+    if p_percentile_min < 0 or p_percentile_max > 1:
+      raise ValueError(
+          "p_percentile_min and p_percentile_max must be in [0, 1]")
+    if p_percentile_min > p_percentile_max:
+      raise ValueError("p_percentile_min must be <= p_percentile_max")
+    if init_search_step <= 0:
+      raise ValueError("init_search_step must be positive")
+    if search_level < 1:
+      raise ValueError("search_level must be >= 1")
     self.init_p_percentile_min = p_percentile_min
     self.init_p_percentile_max = p_percentile_max
     self.init_search_step = init_search_step
@@ -104,8 +113,13 @@ class AutoTune:
     self.reset()
     p_percentile_range = self.get_percentile_range()
     searched = dict()
+    eigenvectors = np.empty((0, 0))
+    n_clusters = 1
+    best_p_percentile = p_percentile_range[0]
+    best_p_percentile_index = 0
     for _ in range(self.search_level):
       min_ratio = np.inf
+      found_finite = False
       for index, p_percentile in enumerate(p_percentile_range):
         if p_percentile in searched:
           ratio, eigenvectors_p, n_clusters_p = searched[p_percentile]
@@ -115,12 +129,18 @@ class AutoTune:
           ratio, eigenvectors_p, n_clusters_p = p_percentile_to_ratio(
               p_percentile)
           searched[p_percentile] = (ratio, eigenvectors_p, n_clusters_p)
-        if ratio < min_ratio:
+        if np.isfinite(ratio) and ratio < min_ratio:
           min_ratio = ratio
           eigenvectors = eigenvectors_p
           n_clusters = n_clusters_p
           best_p_percentile = p_percentile
           best_p_percentile_index = index
+          found_finite = True
+        elif not found_finite and index == 0:
+          eigenvectors = eigenvectors_p
+          n_clusters = n_clusters_p
+          best_p_percentile = p_percentile
+          best_p_percentile_index = 0
       # If the search range is not valid or search step is too small, we stop
       if not p_percentile_range or len(
           p_percentile_range) == 1 or self.search_step < MIN_SEARCH_STEP:

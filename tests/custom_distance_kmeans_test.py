@@ -156,6 +156,27 @@ class TestCustomDistanceKmeans(unittest.TestCase):
       custom_distance_kmeans.CustomKMeans(
           n_clusters=2, centroids=np.zeros((2, 3))).predict(matrix)
 
+  def test_edge_cases_single_cluster_empty_and_zero_vector(self):
+    empty = np.zeros((0, 3))
+    np.testing.assert_equal(
+        np.array([], dtype=int),
+        custom_distance_kmeans.run_kmeans(
+            empty, n_clusters=2, custom_dist="cosine", max_iter=10))
+
+    matrix = np.array([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]])
+    np.testing.assert_equal(
+        np.zeros(3, dtype=int),
+        custom_distance_kmeans.run_kmeans(
+            matrix, n_clusters=1, custom_dist="cosine", max_iter=10))
+
+    # Zero vector row should not cause NaN failure under cosine distance.
+    labels = custom_distance_kmeans.run_kmeans(
+        matrix, n_clusters=2, custom_dist="cosine", max_iter=10)
+    self.assertEqual((3,), labels.shape)
+
+    with self.assertRaises(ValueError):
+      custom_distance_kmeans.CustomKMeans(n_clusters=0).predict(matrix)
+
 
 if __name__ == "__main__":
   unittest.main()

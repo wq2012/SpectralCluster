@@ -75,7 +75,7 @@ class RefinementOptions:
   """Refinement options for the affinity matrix."""
 
   # Sigma value of the Gaussian blur operation.
-  gaussian_blur_sigma: int = 1
+  gaussian_blur_sigma: float = 1
 
   # The p-percentile for the row wise thresholding.
   p_percentile: float = 0.95
@@ -156,7 +156,7 @@ class CropDiagonal(AffinityRefinementOperation):
 class GaussianBlur(AffinityRefinementOperation):
   """Apply Gaussian blur."""
 
-  def __init__(self, sigma: int = 1):
+  def __init__(self, sigma: float = 1):
     self.sigma = sigma
 
   def refine(self, affinity: np.ndarray) -> np.ndarray:
