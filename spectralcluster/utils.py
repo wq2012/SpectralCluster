@@ -13,6 +13,7 @@ _EIGSH_MIN_N = 400
 _SPARSE_DENSITY_THRESHOLD = 0.03
 _EIGSH_MAX_SHIFT = 4.0
 _EIGSH_TOL = 1e-7
+_EIGSH_CHECK_TOL = 1e-2
 
 
 class EigenGapType(enum.Enum):
@@ -62,6 +63,42 @@ def compute_affinity_matrix(embeddings: np.ndarray) -> np.ndarray:
 def _deterministic_v0(n: int) -> np.ndarray:
   """Deterministic pseudo-random starting vector for Lanczos (eigsh)."""
   return np.random.default_rng(0).standard_normal(n)
+
+
+def _eigsh_largest(
+    mat: typing.Union[np.ndarray, sparse.spmatrix],
+    k: int) -> typing.Tuple[np.ndarray, np.ndarray]:
+  """Compute the k largest eigenpairs of a symmetric matrix with Lanczos.
+
+  Lanczos iterations from a single starting vector can miss copies of repeated
+  (or almost repeated) eigenvalues, such as the eigenvalue 1.0 that the
+  normalized similarity has once for every well separated cluster. Therefore,
+  search the complement of the eigenvectors that were found until there are no
+  larger eigenvalues left in it.
+  """
+  n = mat.shape[0]
+  v0 = _deterministic_v0(n)
+  vals, vecs = sparse_linalg.eigsh(mat, k=k, which="LA", tol=_EIGSH_TOL, v0=v0)
+  bound = float(np.max(np.asarray(abs(mat).sum(axis=1))))
+
+  while True:
+    # This moves the known eigenvalues below all the other ones.
+    def deflated(x, vals=vals, vecs=vecs):
+      x = np.ravel(x)
+      return mat @ x - vecs @ ((vals + 2.0 * bound) * (vecs.T @ x))
+
+    operator = sparse_linalg.LinearOperator(
+        (n, n), matvec=deflated, dtype=np.float64)
+    largest = sparse_linalg.eigsh(
+        operator, k=1, which="LA", return_eigenvectors=False,
+        tol=_EIGSH_CHECK_TOL, v0=v0)[0]
+    if largest <= np.min(vals) + _EIGSH_CHECK_TOL * np.max(np.abs(vals)):
+      return vals, vecs
+    new_val, new_vec = sparse_linalg.eigsh(
+        operator, k=1, which="LA", tol=_EIGSH_TOL, v0=v0)
+    keep = np.argsort(-vals)[:k - 1]
+    vals = np.append(vals[keep], new_val)
+    vecs = np.column_stack([vecs[:, keep], new_vec])
 
 
 def compute_max_eigenvalue(
@@ -181,17 +218,13 @@ def _sparse_connected_symmetric_eigh(
     return np.array([float(mat[0, 0])]), np.ones((1, 1), dtype=np.float64)
   if n >= 256 and k < n - 2:
     try:
-      v0 = _deterministic_v0(n)
       if descend:
-        vals, vecs = sparse_linalg.eigsh(
-            mat, k=k, which="LA", tol=_EIGSH_TOL, v0=v0)
-        return vals, vecs
+        return _eigsh_largest(mat, k)
       row_abs_sum = np.asarray(np.abs(mat).sum(axis=1)).ravel()
       shift = float(np.max(row_abs_sum)) + 1.0
       if shift <= _EIGSH_MAX_SHIFT or n > 2048:
         shifted = sparse.eye(n, format="csr", dtype=np.float64) * shift - mat
-        vals_s, vecs = sparse_linalg.eigsh(
-            shifted, k=k, which="LA", tol=_EIGSH_TOL, v0=v0)
+        vals_s, vecs = _eigsh_largest(shifted, k)
         return shift - vals_s, vecs
     except (sparse_linalg.ArpackError, ValueError, RuntimeError):
       pass
@@ -257,12 +290,9 @@ def _truncated_symmetric_eigh(
     try:
       is_sparse = (
           np.count_nonzero(input_matrix) < _SPARSE_DENSITY_THRESHOLD * n * n)
-      v0 = _deterministic_v0(n)
       if descend:
         mat = sparse.csr_matrix(input_matrix) if is_sparse else input_matrix
-        vals, vecs = sparse_linalg.eigsh(
-            mat, k=k, which="LA", tol=_EIGSH_TOL, v0=v0)
-        return vals, vecs
+        return _eigsh_largest(mat, k)
       # Shift so smallest eigenvalues of M become largest eigenvalues of S.
       # Only use shifted Lanczos when shift is small (normalized Laplacians);
       # for large-shift unnormalized Laplacians, LAPACK evr is much faster.
@@ -275,8 +305,7 @@ def _truncated_symmetric_eigh(
         else:
           shifted = -np.asarray(input_matrix, dtype=np.float64)
           shifted[np.diag_indices(n)] += shift
-        vals_s, vecs = sparse_linalg.eigsh(
-            shifted, k=k, which="LA", tol=_EIGSH_TOL, v0=v0)
+        vals_s, vecs = _eigsh_largest(shifted, k)
         return shift - vals_s, vecs
     except (sparse_linalg.ArpackError, ValueError, RuntimeError):
       pass

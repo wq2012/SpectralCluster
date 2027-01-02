@@ -1,5 +1,6 @@
 import unittest
 import numpy as np
+from scipy import sparse
 from spectralcluster import autotune
 from spectralcluster import configs
 from spectralcluster import constraint
@@ -1001,6 +1002,21 @@ class TestSpectralClusterer(unittest.TestCase):
         col = vecs_fast[:, j]
         res = lap_dense @ col - w_dense[j] * col
         self.assertLess(float(np.linalg.norm(res)), 1e-5)
+
+  def test_many_separated_clusters(self):
+    rng = np.random.default_rng(2)
+    labels = rng.integers(16, size=480)
+    noise = rng.random((480, 480))
+    affinity = np.where(
+        labels[:, None] == labels[None, :], 1 - 0.15 * (noise + noise.T), 0.0)
+    np.fill_diagonal(affinity, 1.0)
+    clusterer = spectral_clusterer.SpectralClusterer(
+        min_clusters=2, max_clusters=20, laplacian_type=LaplacianType.GraphCut)
+    for matrix in (affinity, sparse.csr_matrix(affinity)):
+      predicted = clusterer.predict_with_affinity(matrix)
+      np.testing.assert_array_equal(
+          utils.enforce_ordered_labels(labels),
+          utils.enforce_ordered_labels(predicted))
 
   def test_diarization_preset_single_and_multi_speaker(self):
     rng = np.random.default_rng(23)
