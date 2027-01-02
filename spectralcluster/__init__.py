@@ -57,6 +57,7 @@ EigenGapType = utils.EigenGapType
 
 VbxOptions = vbx.VbxOptions
 vbx_refine = vbx.vbx_refine
+vbx_refine_with_proba = vbx.vbx_refine_with_proba
 
 ICASSP2018_REFINEMENT_SEQUENCE = configs.ICASSP2018_REFINEMENT_SEQUENCE
 TURNTODIARIZE_REFINEMENT_SEQUENCE = configs.TURNTODIARIZE_REFINEMENT_SEQUENCE
@@ -108,5 +109,6 @@ __all__ = [
     "utils",
     "vbx",
     "vbx_refine",
+    "vbx_refine_with_proba",
     "weighted_ward_compress",
 ]

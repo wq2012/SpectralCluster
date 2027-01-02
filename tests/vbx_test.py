@@ -55,11 +55,10 @@ class TestVbxRefinement(unittest.TestCase):
     # Over-clustered init: split each speaker into 2 sub-clusters (K=6).
     init_over = y_true.copy()
     init_over[90:] += 3
-    labels, proba = vbx.vbx_refine(
+    labels, proba = vbx.vbx_refine_with_proba(
         x_noisy,
         init_over,
-        options=vbx.VbxOptions(fa=0.35, fb=12.0, p_loop=0.90, snr=1.5),
-        return_proba=True)
+        options=vbx.VbxOptions(fa=0.35, fb=12.0, p_loop=0.90, snr=1.5))
     self.assertEqual(3, len(np.unique(labels)))
     self.assertEqual((x.shape[0], 3), proba.shape)
     np.testing.assert_allclose(
@@ -79,20 +78,19 @@ class TestVbxRefinement(unittest.TestCase):
     self.assertEqual(3, len(np.unique(labels_gmm)))
 
   def test_vbx_edge_cases_and_validation(self):
-    y0, p0 = vbx.vbx_refine(np.zeros((0, 4)), np.array([], dtype=int),
-                            return_proba=True)
+    y0, p0 = vbx.vbx_refine_with_proba(
+        np.zeros((0, 4)), np.array([], dtype=int))
     self.assertEqual((0,), y0.shape)
     self.assertEqual((0, 0), p0.shape)
     self.assertEqual((0,), vbx.vbx_refine(np.zeros((0, 4)), np.array([])).shape)
 
-    y2, p2 = vbx.vbx_refine(np.eye(2, 4), np.array([0, 1]), return_proba=True)
+    y2, p2 = vbx.vbx_refine_with_proba(np.eye(2, 4), np.array([0, 1]))
     self.assertEqual((2,), y2.shape)
     self.assertEqual((2, 2), p2.shape)
     self.assertEqual((2,), vbx.vbx_refine(np.eye(2, 4), np.array([0, 1])).shape)
 
     # Single-cluster shortcut.
-    y1, p1 = vbx.vbx_refine(np.ones((5, 4)), np.zeros(5, dtype=int),
-                            return_proba=True)
+    y1, p1 = vbx.vbx_refine_with_proba(np.ones((5, 4)), np.zeros(5, dtype=int))
     np.testing.assert_equal(np.zeros(5, dtype=int), y1)
     self.assertEqual((5, 1), p1.shape)
 

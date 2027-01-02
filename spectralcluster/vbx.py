@@ -114,26 +114,6 @@ def vbx_refine_with_proba(
     options: typing.Optional[VbxOptions] = None,
     sample_weight: typing.Optional[np.ndarray] = None,
     min_clusters: int = 1) -> typing.Tuple[np.ndarray, np.ndarray]:
-  """Refine clustering via VBx and return ``(labels, proba)``."""
-  res = vbx_refine(
-      embeddings,
-      init_labels,
-      options=options,
-      sample_weight=sample_weight,
-      min_clusters=min_clusters,
-      return_proba=True)
-  assert isinstance(res, tuple)
-  return res
-
-
-def vbx_refine(
-    embeddings: np.ndarray,
-    init_labels: np.ndarray,
-    options: typing.Optional[VbxOptions] = None,
-    sample_weight: typing.Optional[np.ndarray] = None,
-    min_clusters: int = 1,
-    return_proba: bool = False) -> typing.Union[
-        np.ndarray, typing.Tuple[np.ndarray, np.ndarray]]:
   """Refine an initial clustering via pure-NumPy Variational Bayes HMM (VBx).
 
   Args:
@@ -142,11 +122,11 @@ def vbx_refine(
     options: optional ``VbxOptions``; uses defaults when None
     sample_weight: optional non-negative weights of shape (n_samples,)
     min_clusters: lower bound on active speakers during VBx pruning
-    return_proba: if True, returns ``(labels, proba)`` where ``proba`` has
-      shape ``(n_samples, n_active_clusters)``
 
   Returns:
-    labels (or ``(labels, proba)`` when ``return_proba=True``)
+    labels: compact integer labels of shape ``(n_samples,)``
+    proba: float64 posterior responsibilities of shape
+      ``(n_samples, n_active_clusters)``
   """
   opts = options if options is not None else VbxOptions()
   emb = np.asarray(embeddings, dtype=np.float64)
@@ -157,18 +137,13 @@ def vbx_refine(
   if init_arr.shape[0] != n:
     raise ValueError("init_labels must have length equal to n_samples")
   if n == 0:
-    empty_y = np.array([], dtype=int)
-    if return_proba:
-      return empty_y, np.zeros((0, 0), dtype=np.float64)
-    return empty_y
+    return np.array([], dtype=int), np.zeros((0, 0), dtype=np.float64)
   if n <= 2:
     _, inv_small = np.unique(init_arr, return_inverse=True)
-    if return_proba:
-      k_s = int(inv_small.max()) + 1
-      p_s = np.zeros((n, k_s), dtype=np.float64)
-      p_s[np.arange(n), inv_small] = 1.0
-      return inv_small.astype(int), p_s
-    return inv_small.astype(int)
+    k_s = int(inv_small.max()) + 1
+    p_s = np.zeros((n, k_s), dtype=np.float64)
+    p_s[np.arange(n), inv_small] = 1.0
+    return inv_small.astype(int), p_s
 
   if sample_weight is None:
     w = np.ones(n, dtype=np.float64)
@@ -187,10 +162,7 @@ def vbx_refine(
   uniq, inv = np.unique(init_arr, return_inverse=True)
   k = int(uniq.size)
   if k <= 1:
-    zeros = np.zeros(n, dtype=int)
-    if return_proba:
-      return zeros, np.ones((n, 1), dtype=np.float64)
-    return zeros
+    return np.zeros(n, dtype=int), np.ones((n, 1), dtype=np.float64)
 
   # Soft one-hot initialization (0.9 on initial cluster, 0.1 spread elsewhere).
   gamma = np.full((n, k), 0.1 / max(k - 1, 1), dtype=np.float64)
@@ -233,10 +205,7 @@ def vbx_refine(
         n_s = w_gamma.sum(axis=0)
         k = gamma.shape[1]
         if k == 1:
-          zeros = np.zeros(n, dtype=int)
-          if return_proba:
-            return zeros, np.ones((n, 1), dtype=np.float64)
-          return zeros
+          return np.zeros(n, dtype=int), np.ones((n, 1), dtype=np.float64)
 
     # Exact isotropic VBx speaker posterior & expected log-likelihoods.
     l_s = 1.0 + ratio * n_s * phi
@@ -265,8 +234,26 @@ def vbx_refine(
 
   hard = np.argmax(gamma, axis=1)
   used_cols, compact_labels = np.unique(hard, return_inverse=True)
-  if return_proba:
-    proba = gamma[:, used_cols]
-    proba = proba / np.maximum(proba.sum(axis=1, keepdims=True), 1e-300)
-    return compact_labels.astype(int), proba
-  return compact_labels.astype(int)
+  proba = gamma[:, used_cols]
+  proba = proba / np.maximum(proba.sum(axis=1, keepdims=True), 1e-300)
+  return compact_labels.astype(int), proba
+
+
+def vbx_refine(
+    embeddings: np.ndarray,
+    init_labels: np.ndarray,
+    options: typing.Optional[VbxOptions] = None,
+    sample_weight: typing.Optional[np.ndarray] = None,
+    min_clusters: int = 1) -> np.ndarray:
+  """Refine an initial clustering via pure-NumPy Variational Bayes HMM (VBx).
+
+  Convenience wrapper around :func:`vbx_refine_with_proba` returning only the
+  refined integer cluster labels.
+  """
+  labels, _ = vbx_refine_with_proba(
+      embeddings,
+      init_labels,
+      options=options,
+      sample_weight=sample_weight,
+      min_clusters=min_clusters)
+  return labels
