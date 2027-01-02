@@ -31,6 +31,116 @@ class Deflicker(enum.Enum):
   Hungarian = enum.auto()
 
 
+class PreClustererType(enum.Enum):
+  """Pre-clustering algorithm used to compress cached embeddings to U1."""
+  # Legacy unweighted complete-linkage AHC (arXiv:2210.13690).
+  CompleteLinkage = enum.auto()
+
+  # Exact Lance-Williams weighted spherical Ward compression. Penalizes
+  # merging already-heavy centroids by (w_a * w_b)/(w_a + w_b) * ||c_a-c_b||^2
+  # so major speakers keep proportional centroid density across repeated
+  # dynamic compressions instead of collapsing into single mega-centroids.
+  WeightedWard = enum.auto()
+
+
+def weighted_ward_compress(
+    embeddings: np.ndarray,
+    weights: typing.Optional[np.ndarray],
+    n_clusters: int) -> np.ndarray:
+  """Compress weighted embeddings to ``n_clusters`` via weighted spherical Ward.
+
+  Uses the exact Lance-Williams Ward recurrence on L2-normalized embeddings
+  with merge cost ``(w_a * w_b) / (w_a + w_b) * ||c_a - c_b||^2`` and
+  cached per-row minima for fast incremental compression.
+
+  Args:
+    embeddings: 2D array of shape (n_samples, n_features)
+    weights: optional positive weights of shape (n_samples,); defaults to ones
+    n_clusters: target number of compressed centroids (1 <= n_clusters)
+
+  Returns:
+    labels: integer array of shape (n_samples,) in ``0..min(n, n_clusters)-1``
+  """
+  n = embeddings.shape[0]
+  if n_clusters < 1:
+    raise ValueError("n_clusters must be >= 1")
+  if n <= n_clusters:
+    return np.arange(n, dtype=int)
+
+  norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+  unit = embeddings / np.maximum(norms, utils.EPS)
+  if weights is None:
+    w = np.ones(n, dtype=np.float64)
+  else:
+    w = np.maximum(np.asarray(weights, dtype=np.float64).reshape(-1), utils.EPS)
+    if w.shape[0] != n:
+      raise ValueError("weights must have length equal to n_samples")
+
+  sim = np.clip(np.matmul(unit, unit.T), -1.0, 1.0)
+  sq_d = np.maximum(2.0 * (1.0 - sim), 0.0)
+  cost = (w[:, None] * w[None, :]) / (w[:, None] + w[None, :]) * sq_d
+  np.fill_diagonal(cost, np.inf)
+
+  row_min_idx = np.argmin(cost, axis=1)
+  row_min_val = cost[np.arange(n), row_min_idx]
+
+  active = np.ones(n, dtype=bool)
+  members = [[i] for i in range(n)]
+  for _ in range(n - n_clusters):
+    a = int(np.argmin(row_min_val))
+    b = int(row_min_idx[a])
+    if a > b:
+      a, b = b, a
+    wa = w[a]
+    wb = w[b]
+    wab = wa + wb
+    d_ab = sq_d[a, b]
+    new_sq_d = np.maximum(
+        ((wa + w) * sq_d[a] + (wb + w) * sq_d[b] - w * d_ab) / (wab + w),
+        0.0)
+    sq_d[a] = new_sq_d
+    sq_d[:, a] = new_sq_d
+    sq_d[a, a] = 0.0
+    w[a] = wab
+    members[a].extend(members[b])
+    members[b] = []
+    active[b] = False
+
+    new_cost = (wab * w) / (wab + w) * new_sq_d
+    new_cost[~active] = np.inf
+    new_cost[a] = np.inf
+    cost[a] = new_cost
+    cost[:, a] = new_cost
+    cost[b, :] = np.inf
+    cost[:, b] = np.inf
+    row_min_val[b] = np.inf
+
+    idx_a = int(np.argmin(new_cost))
+    row_min_idx[a] = idx_a
+    row_min_val[a] = new_cost[idx_a]
+
+    stale = active & ((row_min_idx == a) | (row_min_idx == b))
+    stale[a] = False
+    better = active & (~stale) & (new_cost < row_min_val)
+    better[a] = False
+    if np.any(better):
+      row_min_val[better] = new_cost[better]
+      row_min_idx[better] = a
+    for i in np.flatnonzero(stale):
+      ni = int(np.argmin(cost[i]))
+      row_min_idx[i] = ni
+      row_min_val[i] = cost[i, ni]
+
+  labels = np.empty(n, dtype=int)
+  cid = 0
+  for i in range(n):
+    if active[i]:
+      for idx in members[i]:
+        labels[idx] = cid
+      cid += 1
+  return labels
+
+
 def match_labels(
     current: np.ndarray,
     previous: np.ndarray) -> np.ndarray:
@@ -83,6 +193,7 @@ class MultiStageClusterer:
       weighted_compression: bool = False,
       constraint_threshold: float = 1.0,
       turn_only_single_speaker: bool = False,
+      pre_clusterer_type: PreClustererType = PreClustererType.CompleteLinkage,
   ):
     if L < 0:
       raise ValueError("L must be >= 0")
@@ -90,10 +201,13 @@ class MultiStageClusterer:
       raise ValueError("U1 must be >= max(1, L)")
     if U2 <= U1:
       raise ValueError("U2 must be > U1")
+    if not isinstance(pre_clusterer_type, PreClustererType):
+      raise TypeError("pre_clusterer_type must be a PreClustererType")
     self.deflicker = deflicker
     self.weighted_compression = weighted_compression
     self.constraint_threshold = constraint_threshold
     self.turn_only_single_speaker = turn_only_single_speaker
+    self.pre_clusterer_type = pre_clusterer_type
 
     # Main clusterer.
     self.main = copy.copy(main_clusterer)
@@ -305,11 +419,15 @@ class MultiStageClusterer:
       if self.compression_labels is not None:
         self.compression_labels = np.append(
             self.compression_labels, int(self.compression_labels.max()) + 1)
-      pre_labels = self.pre.fit_predict(cache_view)
       active_weights = (
           self._cache_weights[:self._cache_len]
           if (self.weighted_compression and self._cache_weights is not None)
           else None)
+      if self.pre_clusterer_type == PreClustererType.WeightedWard:
+        pre_labels = weighted_ward_compress(
+            cache_view, active_weights, self.U1)
+      else:
+        pre_labels = self.pre.fit_predict(cache_view)
       pre_centroids = utils.get_cluster_centroids(
           cache_view, pre_labels, weights=active_weights)
       c_mat = (

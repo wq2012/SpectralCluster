@@ -18,6 +18,7 @@ AutoTuneProxy = autotune.AutoTuneProxy
 ConstraintName = constraint.ConstraintName
 ConstraintOptions = constraint.ConstraintOptions
 Deflicker = multi_stage_clusterer.Deflicker
+PreClustererType = multi_stage_clusterer.PreClustererType
 EigenGapType = utils.EigenGapType
 FallbackClustererType = fallback_clusterer.FallbackClustererType
 FallbackOptions = fallback_clusterer.FallbackOptions
@@ -282,20 +283,22 @@ def make_multistage_clusterer(
         main_clusterer=main,
         fallback_threshold=0.5,
         L=50,
-        U1=300,
-        U2=600,
+        U1=200,
+        U2=400,
         deflicker=Deflicker.Hungarian,
-        weighted_compression=True)
+        weighted_compression=True,
+        pre_clusterer_type=PreClustererType.WeightedWard)
   elif key == "diarization_constrained":
     main = make_clusterer("diarization_constrained")
     kwargs = dict(
         main_clusterer=main,
         fallback_threshold=0.5,
         L=50,
-        U1=300,
-        U2=600,
+        U1=200,
+        U2=400,
         deflicker=Deflicker.Hungarian,
         weighted_compression=True,
+        pre_clusterer_type=PreClustererType.WeightedWard,
         constraint_threshold=1.0,
         turn_only_single_speaker=True)
   elif key == "multistage2022":
