@@ -21,6 +21,8 @@ Every stage is independently configurable while remaining 100% backwards-compati
 
 `compute_vmf_affinity` uses chunked BLAS matrix multiplication + `np.argpartition` (`float32` for $N > 512$, weights in `float64`), keeping peak memory $O(\text{chunk} \cdot N)$ and running $5\text{--}6\times$ faster than `sklearn.neighbors.NearestNeighbors`.
 
+**Pluggable ANN backends (`neighbors_fn`, `v1.1.0`)**: `compute_vmf_affinity`, `compute_self_tuning_affinity`, and `compute_knn_affinity` all accept an optional `neighbors_fn(embeddings, k) -> (distances, indices)` callable (matching `sklearn.neighbors.NearestNeighbors.kneighbors` / `faiss.Index.search`), allowing drop-in `faiss`, `hnswlib`, or `pynndescent` acceleration with zero hard dependencies.
+
 ---
 
 ## 2. Affinity Refinement & AutoTune (`spectralcluster.refinement`, `spectralcluster.autotune`)
@@ -86,4 +88,33 @@ Implements Wang et al. (2022) bounded-memory streaming clustering with two pre-c
 - **`CompleteLinkage`** *(legacy default & `multistage2022` preset)*: Unweighted complete-linkage AHC.
 - **`WeightedWard`** *(default in `MultiStageClusterer.from_preset("diarization")`)*: Exact Lance-Williams weighted spherical Ward compression minimizing
   $$\Delta_{\text{Ward}}(a, b) = \frac{w_a w_b}{w_a + w_b} \|c_a - c_b\|^2$$
-  with cached per-row minima. Penalizing heavy-centroid merges prevents major speakers from collapsing into single mega-centroids while weight-1 overlap outliers hoard cache slots, eliminating long-stream quality degradation.
+  with `float32` BLAS similarity, union-find tracking, and vectorized stale-row minimum updates (`v1.1.0`). Penalizing heavy-centroid merges prevents major speakers from collapsing into single mega-centroids while weight-1 overlap outliers hoard cache slots, eliminating long-stream quality degradation.
+- **Strided Re-Clustering (`recluster_every`, `flush()`, `v1.1.0`)**: When `recluster_every > 1`, intermediate steps between full spectral passes assign the incoming frame in $O(K)$ time via cached weighted L2-normalized cluster centroids while still updating the buffer and committing `U2` dynamic compression on the exact same schedule. Calling `flush()` (done automatically at the end of `streaming_predict_sequence`) runs a final full spectral pass, producing identical final labels to `recluster_every=1` with dramatically lower median latency and label flicker.
+
+---
+
+## 8. Pure-NumPy Variational Bayes HMM Refinement (`spectralcluster.vbx`, `v1.1.0`)
+
+Inspired by Landini et al. (2022) VBx, `vbx_refine` / `vbx_refine_with_proba` implements an encoder-agnostic, PLDA-free isotropic Variational Bayes HMM directly on L2-normalized speaker embeddings:
+
+1. **Intrinsic Dimensionality Calibration**: Estimates effective spherical dimensionality via the global covariance participation ratio $d_{\text{eff}} = \operatorname{clip}(\operatorname{tr}(C)^2 / \operatorname{tr}(C^2), 6, 48)$ (independent of initial cluster fragmentation) and prior between-to-within variance ratio $\phi = \text{snr}$.
+2. **Exact $O(N K)$ Scaled Forward-Backward**: Uses a sticky-diagonal HMM transition kernel $P(s_t = j \mid s_{t-1} = i) = p_{\text{loop}} \mathbb{I}(i = j) + (1 - p_{\text{loop}}) \pi_j$ computed in exact scaled linear space (zero `logsumexp` overhead), smoothing isolated reverberant/far-field frame errors. Set `p_loop=0.0` for order-invariant Variational Bayes GMM refinement.
+3. **Automatic Bayesian Speaker Pruning**: Starting from an over-clustered spectral partition (`init_overcluster=8` in `"diarization_farfield"`), inactive speakers whose posterior mass drops below `min_speaker_weight` are pruned automatically (respecting `min_clusters`), simultaneously closing the far-field Auto-$K$ gap and emitting calibrated posterior responsibilities `gamma`.
+
+---
+
+## 9. Soft Probabilities, Overlap Top-$k$, and Enrolled Anchor Clustering (`v1.1.0`)
+
+- **`predict_proba(X, temperature=0.12)`**: Returns exact VBx HMM posterior responsibilities `gamma` when `vbx_options` is set; otherwise computes temperature-calibrated cosine softmax posteriors against the weighted L2-normalized cluster centroids.
+- **`predict_top_k(X, top_k=2, min_prob=0.0)`**: Returns top-$k$ speaker indices and probabilities per frame, masking secondary assignments below `min_prob` with `-1` to flag multi-speaker overlap windows without training a dedicated overlap detector.
+- **`predict_with_enrollment(X, enrollment_embeddings, enrollment_threshold=0.50)`**: Clusters `X` cleanly with Auto-$K$ (preventing absent enrolled speakers from distorting $k$-NN graph neighborhoods), then solves optimal threshold-gated Hungarian assignment between enrolled prototypes (supporting single 1D or averaged 2D multi-utterance voiceprints) and discovered cluster centroids. Present enrolled speakers receive deterministic IDs `0..M-1`, absent enrolled speakers receive zero audio assignments, and unenrolled speakers are automatically discovered as `unknown_0, unknown_1, ...`.
+
+---
+
+## 10. Large-Scale Sparse Landmark Spectral Clustering (`spectralcluster.nystrom`, `v1.1.0`)
+
+For multi-hour recordings or large corpora ($N \ge 2{,}500$), `NystromOptions` / `landmark_spectral_embedding` implements Landmark-Based Sparse Representation Spectral Clustering (Cai & Chen, IEEE TCYB 2015):
+
+1. **Landmark Selection & Pruning**: Draws a uniform subsample, runs `kmeans_iters=3` fast spherical (or Euclidean) refinement steps, and prunes low-count noise/overlap landmarks.
+2. **Sparse Bipartite Representation**: Connects each of the $N$ samples to its $r$ nearest landmarks (`n_anchor_neighbors=12`) via chunked `float32` BLAS in $O(N m)$ time and $O(N r)$ memory, forming row-normalized sparse $Z \in \mathbb{R}^{N \times m}$ ($Z \mathbf{1}_m = \mathbf{1}_N$).
+3. **Exact Implicit Normalized Laplacian**: Letting $D_L = \operatorname{diag}(Z^\top \mathbf{1}_N)$ and $\hat{Z} = Z D_L^{-1/2}$, the implicit $N \times N$ similarity $S = \hat{Z}\hat{Z}^\top$ is strictly PSD with unit row sums ($S\mathbf{1}_N = \mathbf{1}_N$). Eigendecomposing only the tiny $m \times m$ Gram matrix $G = \hat{Z}^\top \hat{Z}$ yields exact normalized Laplacian eigenvalues $\lambda_k = 1 - \sigma_k^2 \in [0, 1]$ and eigenvectors $U_k = \hat{Z} V_k \Sigma_k^{-1}$ without ever materializing an $N \times N$ matrix.

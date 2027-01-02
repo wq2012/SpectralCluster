@@ -16,7 +16,7 @@ from . import spectral_clusterer
 from . import utils
 from . import vbx
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 AffinityType = affinity.AffinityType
 

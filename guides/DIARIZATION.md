@@ -22,24 +22,17 @@ print(f"Estimated speakers: {clusterer.n_clusters_}")
 
 ### Far-Field & Reverberant Meetings (e.g. AMI SDM)
 
-Reverberant single-distant-microphone (SDM) embeddings exhibit wider, speaker-dependent intra-cluster variance than close-talk audio. Replacing the fixed vMF temperature with Zelnik-Manor & Perona local cosine scaling adapts per speaker automatically:
+Reverberant single-distant-microphone (SDM) embeddings exhibit wider, speaker-dependent intra-cluster variance and isolated noisy frames. In `v1.1.0`, the dedicated `"diarization_farfield"` preset combines Zelnik-Manor & Perona local cosine scaling with pure-NumPy Variational Bayes HMM (`VbxOptions`) temporal smoothing and automatic Bayesian speaker pruning:
 
 ```python
-from spectralcluster import AffinityType, SpectralClusterer, affinity
+from spectralcluster import SpectralClusterer
 
-clusterer = SpectralClusterer.from_preset(
-    "diarization",
-    eigengap_reg=0.05,
-    affinity_function=affinity.make_affinity_function(
-        AffinityType.SelfTuning,
-        n_neighbors=20,
-        local_scale_k=7,
-        metric="cosine",
-        sparse_output=True,
-    ),
-)
+clusterer = SpectralClusterer.from_preset("diarization_farfield")
 labels = clusterer.predict(embeddings)
+proba = clusterer.proba_  # exact VBx HMM posterior responsibilities
 ```
+
+You can also invoke standalone pure-NumPy VBx refinement on any initial labels via `vbx_refine(embeddings, init_labels, options=VbxOptions(...))` or `vbx_refine_with_proba(...)` (set `p_loop=0.0` for order-invariant VB-GMM refinement).
 
 ---
 
@@ -98,7 +91,68 @@ Hard mode mathematically guarantees **100% Must-Link satisfaction** (including m
 
 ---
 
-## 4. End-to-End Open-Source Diarization Ecosystem
+## 4. Enrolled Anchor-Speaker Clustering (`predict_with_enrollment`, `v1.1.0`)
+
+When one or more participants have pre-enrolled voiceprints (single vector or multiple utterances per speaker), `predict_with_enrollment` clusters the full recording with Auto-$K$ and runs optimal threshold-gated Hungarian matching:
+
+```python
+from spectralcluster import SpectralClusterer
+
+clusterer = SpectralClusterer.from_preset("diarization")  # or "diarization_farfield"
+labels, label_to_name = clusterer.predict_with_enrollment(
+    embeddings,
+    enrollment_embeddings={
+        "Alice": alice_enrollment_utts,  # shape (n_utts, dim) -> auto-averaged
+        "Bob": bob_voiceprint,           # shape (dim,)
+        "Charlie": charlie_voiceprint,   # absent from recording -> 0 false alarms
+    },
+    enrollment_threshold=0.50,
+)
+# Present enrolled speakers -> IDs 0..M-1; unenrolled speakers -> "unknown_0", ...
+```
+
+---
+
+## 5. Soft Probabilities & Overlap-Aware Top-k (`predict_proba`, `predict_top_k`, `v1.1.0`)
+
+For overlapping speech detection or downstream confidence weighting, call `predict_proba` or `predict_top_k`:
+
+```python
+from spectralcluster import SpectralClusterer
+
+clusterer = SpectralClusterer.from_preset("diarization_farfield")  # or "diarization"
+proba = clusterer.predict_proba(embeddings)  # shape (n_samples, n_clusters)
+
+# Secondary speakers below min_prob receive label -1; above min_prob flag overlap
+top_labels, top_probs = clusterer.predict_top_k(embeddings, top_k=2, min_prob=0.25)
+overlap_frames = top_labels[:, 1] >= 0
+```
+
+---
+
+## 6. Multi-Hour Audio & Pluggable ANN Backends (`v1.1.0`)
+
+For multi-hour recordings or large offline corpora ($N \ge 2{,}500$), use `"diarization_large"` ($O(Nm)$ Sparse Landmark Spectral Clustering):
+
+```python
+from spectralcluster import NystromOptions, SpectralClusterer
+
+# Activates Sparse LSC automatically when N >= 2,500; exact sparse vMF below
+clusterer = SpectralClusterer.from_preset("diarization_large")
+labels = clusterer.predict(multi_hour_embeddings)
+
+# Or customize landmark count / threshold explicitly
+custom = SpectralClusterer.from_preset(
+    "diarization_large",
+    nystrom_options=NystromOptions(n_landmarks=400, n_anchor_neighbors=15, min_samples=2000),
+)
+```
+
+For exact graph affinities with external ANN libraries (`faiss`, `hnswlib`, `pynndescent`), pass `neighbors_fn(embeddings, k) -> (distances, indices)` to `compute_vmf_affinity`, `compute_self_tuning_affinity`, or `compute_knn_affinity`.
+
+---
+
+## 7. End-to-End Open-Source Diarization Ecosystem
 
 `SpectralCluster` pairs seamlessly with open-source speaker embedding, segmentation, and evaluation toolkits:
 

@@ -1,6 +1,6 @@
-# Migration Guide: v0.2.x to v1.0.0
+# Migration Guide: v0.2.x → v1.0.0 → v1.1.0
 
-`SpectralCluster v1.0.0` is **100% backwards-compatible** with `v0.2.x`. Every existing import, enum, constructor signature, and paper configuration works unchanged—including bare zero-argument `SpectralClusterer()` and `MultiStageClusterer(...)`.
+`SpectralCluster v1.1.0` is **100% backwards-compatible** with `v0.2.x` and `v1.0.0`. Every existing import, enum, constructor signature, and paper configuration works unchanged—including bare zero-argument `SpectralClusterer()` and `MultiStageClusterer(...)`.
 
 ---
 
@@ -28,23 +28,43 @@ clusterer = SpectralClusterer.from_preset("diarization")
 labels = clusterer.predict(embeddings)
 ```
 
-For reverberant **far-field** meetings (e.g., AMI SDM), switch to local-scaling cosine affinity:
+For reverberant **far-field** meetings (e.g., AMI SDM), use the built-in `v1.1.0` `"diarization_farfield"` preset (sparse local-scale cosine `SelfTuning` + pure-NumPy Variational Bayes HMM refinement):
 
 ```python
-from spectralcluster import AffinityType, SpectralClusterer, affinity
+from spectralcluster import SpectralClusterer
 
-clusterer = SpectralClusterer.from_preset(
-    "diarization",
-    eigengap_reg=0.05,
-    affinity_function=affinity.make_affinity_function(
-        AffinityType.SelfTuning,
-        n_neighbors=20,
-        local_scale_k=7,
-        metric="cosine",
-        sparse_output=True,
-    ),
-)
+clusterer = SpectralClusterer.from_preset("diarization_farfield")
 labels = clusterer.predict(embeddings)
+proba = clusterer.proba_  # calibrated VBx HMM posteriors (n_samples, n_clusters)
+```
+
+### Soft Probabilities, Overlap Top-k, and Enrolled Speakers (`v1.1.0`)
+
+```python
+from spectralcluster import SpectralClusterer
+
+clusterer = SpectralClusterer.from_preset("diarization")
+
+# Calibrated soft cluster probabilities & overlap-aware top-2 speakers
+proba = clusterer.predict_proba(embeddings)
+top_labels, top_probs = clusterer.predict_top_k(embeddings, top_k=2, min_prob=0.25)
+
+# Semi-supervised enrolled anchor speakers + automatic unknown discovery
+labels, names = clusterer.predict_with_enrollment(
+    embeddings,
+    enrollment_embeddings={"Alice": alice_utts, "Bob": bob_vec},
+    enrollment_threshold=0.50,
+)
+```
+
+### Multi-Hour / Large-Scale Offline Audio (`v1.1.0`)
+
+```python
+from spectralcluster import SpectralClusterer
+
+# Automatically switches to O(N * m) Sparse LSC when N >= 2,500
+clusterer = SpectralClusterer.from_preset("diarization_large")
+labels = clusterer.predict(embeddings_50k)
 ```
 
 ### Constrained Clustering (Soft vs. Hard)
@@ -70,10 +90,10 @@ labels = clusterer.predict(embeddings)
 from spectralcluster import Deflicker, MultiStageClusterer, SpectralClusterer
 ms = MultiStageClusterer(SpectralClusterer(), L=50, U1=200, U2=400, deflicker=Deflicker.Hungarian)
 
-# After (v1.0.0 — WeightedWard compression + vMF diarization preset)
+# After (v1.1.0 — vectorized WeightedWard + optional ultra-low-latency stride)
 from spectralcluster import MultiStageClusterer
-ms = MultiStageClusterer.from_preset("diarization")
-labels = ms.streaming_predict_sequence(embeddings)
+ms = MultiStageClusterer.from_preset("diarization", recluster_every=5)
+labels = ms.streaming_predict_sequence(embeddings)  # auto-flushes final pass
 ```
 
 ### General-Purpose Auto-$K$ Clustering & `scikit-learn` Estimator API
@@ -95,6 +115,8 @@ cloned = clone(clusterer)
 | Preset | Purpose | Auto-$K$ | Speed |
 | :--- | :--- | :--- | :--- |
 | `"diarization"` | Offline close-talk/broadcast speaker diarization (`vMF` + `RegularizedRatio` + `ClusterQR`) | Yes ($1 \dots 15$) | Fast (sparse) |
+| `"diarization_farfield"` | Far-field / reverberant diarization (`SelfTuning-cos` + pure-NumPy VBx HMM) | Yes ($1 \dots 15$) | Fast (sparse + $O(NK)$ HMM) |
+| `"diarization_large"` | Multi-hour / large-scale corpora ($N \ge 2{,}500$ via $O(Nm)$ Sparse LSC; exact vMF below) | Yes ($1 \dots 15$) | Ultra-fast ($O(Nm)$) |
 | `"diarization_constrained"` | Soft-constrained diarization for noisy turn detectors | Yes ($1 \dots 15$) | Fast (sparse) |
 | `"diarization_hard_constrained"` | Hard ML/CL-enforced diarization & constrained clustering | Yes ($1 \dots 15$) | Fast (sparse) |
 | `"general"` | General-purpose tabular/manifold/embedding Auto-$K$ (`SelfTuning` + `AlignmentCost` + `ClusterQR`) | Yes ($2 \dots 15$) | Fast (sparse) |

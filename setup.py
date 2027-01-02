@@ -3,7 +3,7 @@
 import os
 import setuptools
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 with open("README.md", "r", encoding="utf-8") as file_object:
   LONG_DESCRIPTION = file_object.read()

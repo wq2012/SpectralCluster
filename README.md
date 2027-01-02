@@ -9,9 +9,9 @@
 
 Fast, pure-NumPy/SciPy **Auto-K**, **Constrained (Soft & Hard)**, and **Real-Time Streaming** Spectral Clustering in Python — engineered first for **Speaker Diarization** and generalized for **arbitrary tabular, manifold, and embedding clustering**.
 
-- **100% Backwards-Compatible (`v1.0.0`)**: Bare `SpectralClusterer()`, `MultiStageClusterer(...)`, and exact paper configs (`icassp2018`, `turntodiarize`, `nme2019`, `multistage2022`) work identically to `v0.2.x` while running **4×–11× faster**.
-- **Wins Head-to-Head on Quality & Speed**: Auto-K `preset("diarization")` beats Oracle-K `scikit-learn` `SpectralClustering`, `HDBSCAN`, `AHC`, and legacy presets across AMI IHM, AMI SDM far-field, VoxConverse, and 8 general clustering benchmarks.
-- **Zero Heavy Dependencies**: Only `numpy`, `scipy`, and `scikit-learn`. Full `scikit-learn` estimator compatibility (`fit`, `fit_predict`, `get_params`, `set_params`, `clone`).
+- **100% Backwards-Compatible (`v1.1.0`)**: Bare `SpectralClusterer()`, `MultiStageClusterer(...)`, and exact paper configs (`icassp2018`, `turntodiarize`, `nme2019`, `multistage2022`) work identically to `v0.2.x` while running **4×–11× faster**.
+- **Wins Head-to-Head Across Close-Talk, Far-Field, Streaming & Large Scale**: Auto-K `preset("diarization")` (`2.11% DER` AMI IHM, `1.15% DER` VoxConverse) and Auto-K `preset("diarization_farfield")` with pure-NumPy **VBx HMM** (`4.62% DER` AMI SDM) both beat **Oracle-K `scikit-learn` `SpectralClustering`**, while `preset("diarization_large")` scales to **N=50,000 in 316 ms** on 1 CPU thread.
+- **Diarization Power Features, Zero Heavy Dependencies**: Only `numpy`, `scipy`, and `scikit-learn`. Includes pure-NumPy **VBx**, **enrolled anchor speakers** (`predict_with_enrollment`), **overlap-aware soft probabilities** (`predict_proba` / `predict_top_k`), pluggable ANN `neighbors_fn` (`faiss`/`hnswlib`), ultra-low-latency strided streaming (`recluster_every`), and full `scikit-learn` estimator compatibility.
 
 ![refinement](https://raw.githubusercontent.com/wq2012/SpectralCluster/master/resources/refinement.png)
 
@@ -49,12 +49,24 @@ pip install spectralcluster
 ```python
 from spectralcluster import SpectralClusterer
 
+# Close-talk & broadcast (Auto-K, 1-15 speakers)
 clusterer = SpectralClusterer.from_preset("diarization")
 labels = clusterer.predict(embeddings)  # shape: (n_samples, n_features)
-print(clusterer.n_clusters_)            # estimated speaker count
+
+# Far-field / reverberant audio (local-scale SelfTuning + pure-NumPy VBx HMM)
+ff = SpectralClusterer.from_preset("diarization_farfield")
+labels_ff = ff.predict(embeddings)
+top_labels, top_probs = ff.predict_top_k(embeddings, top_k=2, min_prob=0.25)
+
+# Semi-supervised enrolled anchor speakers + automatic unknown discovery
+labels_enr, names = clusterer.predict_with_enrollment(
+    embeddings, {"Alice": alice_utts, "Bob": bob_vec}, enrollment_threshold=0.50)
+
+# Multi-hour / large-scale corpora (O(N * m) Sparse LSC when N >= 2,500)
+labels_big = SpectralClusterer.from_preset("diarization_large").predict(embs_50k)
 ```
 
-*For reverberant far-field audio (e.g., AMI SDM) or duration-weighted turns (`sample_weight`), see [guides/DIARIZATION.md](https://github.com/wq2012/SpectralCluster/blob/master/guides/DIARIZATION.md).*
+*For duration-weighted turns (`sample_weight`), standalone `vbx_refine`, or pluggable ANN `neighbors_fn` (`faiss`/`hnswlib`), see [guides/DIARIZATION.md](https://github.com/wq2012/SpectralCluster/blob/master/guides/DIARIZATION.md).*
 
 ### 2. Constrained Clustering
 
@@ -78,9 +90,11 @@ hard_labels = SpectralClusterer.from_preset("diarization_hard_constrained").pred
 ```python
 from spectralcluster import MultiStageClusterer
 
-stream_clusterer = MultiStageClusterer.from_preset("diarization")
+# Vectorized WeightedWard; optional recluster_every=5 for <0.05 ms median steps
+stream_clusterer = MultiStageClusterer.from_preset("diarization", recluster_every=5)
 for embedding in embedding_stream:
   labels = stream_clusterer.streaming_predict(embedding)
+final_labels = stream_clusterer.flush()  # exact full-precision final pass
 ```
 
 ### 4. General-Purpose Auto-K Clustering
@@ -109,17 +123,18 @@ ms22     = MultiStageClusterer.from_preset("multistage2022") # Wang et al., arXi
 
 Real speaker embeddings extracted with [FlaxSpeaker](https://github.com/wq2012/FlaxSpeaker) ONNX on full **AMI Test** (16 meetings, ~9.1 h) and **VoxConverse Dev** (60 sessions, 1–17 speakers), plus 8 standard non-audio benchmarks:
 
-| Benchmark | `SpectralCluster v1.0` | Best Baseline | Speedup / Notes |
+| Benchmark | `SpectralCluster v1.1` | Best Baseline | Speedup / Notes |
 | :--- | :---: | :---: | :--- |
 | **AMI IHM** *(16 full mtgs, close-talk)* | **2.11% DER** *(Auto-K, 93.8% exact)* | 3.16% *(sklearn Spectral, Oracle-K)* | **2.9× faster** than sklearn; **39× faster** than Turn-to-Diarize |
-| **AMI SDM** *(16 full mtgs, far-field)* | **4.70% DER** *(Oracle-K)* · **8.20%** *(Auto-K)* | 5.52% *(Oracle-K)* · 15.78% *(Auto-K)* | Local-scale `SelfTuning(metric="cosine")`, **3.4× faster** than sklearn |
+| **AMI SDM** *(16 full mtgs, far-field)* | **4.62% DER** *(Auto-K)* · **3.30%** *(Oracle-K)* | 5.52% *(sklearn Oracle-K)* · 8.20% *(v1.0 Auto-K)* | `diarization_farfield` (pure-NumPy **VBx**): Auto-K beats Oracle-K sklearn! |
 | **VoxConverse** *(60 sessions, 1–17 spks)* | **1.15% DER** *(Auto-K, 73.3% exact)* | 1.98% *(AHC)* · 4.03% *(HDBSCAN)* · 9.09% *(sklearn)* | Handles 1–17 speakers cleanly with sparse vMF + `RegularizedRatio` |
+| **Enrolled Anchor Clustering** *(IHM / SDM)* | **98.66% / 94.05% Acc** *(3.05% / 6.28% DER)* | 93.58% / 64.52% Acc *(17.51% / 35.34% DER)* | **+29.5 pp** far-field accuracy vs per-frame cosine; `0.803` overlap ROC-AUC |
 | **Turn-Level Constrained** *(AMI / VoxC)* | **2.25% / 2.11% DER** *(100% ML & CL sat)* | 6.88% / 10.39% *(Legacy Turn-to-Diarize)* | Soft mode achieves **3.66% / 1.89% DER**; 100% pass on adversarial ML/CL |
-| **Streaming Multi-Stage** *(AMI IHM, 16 mtgs)* | **2.63% DER** *(`WeightedWard`, 20.5 ms/step)* | 13.49% *(Legacy `CompleteLinkage`)* | Within **0.52%** of unbounded offline (`2.11%`); **5.1× lower DER** |
+| **Streaming Multi-Stage** *(AMI IHM, 16 mtgs)* | **2.63% DER** *(0.03 ms med / 0.12% flicker)* | 13.49% *(CompleteLinkage)* · 20.5 ms *(v1.0 Ward)* | Vectorized `WeightedWard` + `recluster_every=5` (2.35× lower stride-1 P95) |
 | **General Auto-K** *(8 non-audio datasets)* | **0.8512 ARI / 0.8662 NMI** *(Auto-K)* | 0.8159 ARI *(sklearn Spectral, Oracle-K)* | Beats Oracle-K sklearn Spectral & AHC (`K-MAE = 0.12`, 7/8 exact K) |
-| **Scaling (N=2,000)** | **56.0 ms** *(`diarization`)* · **387 ms** *(`icassp18`)* | 109.6 ms *(sklearn)* · 4,380 ms *(`v0.2.24`)* | **11.3× faster** `icassp2018`; **2.0×–2.9× faster** than sklearn |
+| **Large-Scale Scaling** *(N=50k / 9.1h AMI)* | **316 ms** *(N=50k, ARI=0.999)* · **341 ms** *(9.1h)* | 975 ms at N=5k *(sklearn)* · 4,380 ms at N=2k *(v0.2)* | `diarization_large` (`NystromOptions` Sparse LSC): **16× faster** than sklearn at N=5k |
 
-Full 6-table results and methodology: **[guides/BENCHMARKS.md](https://github.com/wq2012/SpectralCluster/blob/master/guides/BENCHMARKS.md)**.
+Full benchmark tables and methodology: **[guides/BENCHMARKS.md](https://github.com/wq2012/SpectralCluster/blob/master/guides/BENCHMARKS.md)**.
 
 ---
 
@@ -129,8 +144,8 @@ Full 6-table results and methodology: **[guides/BENCHMARKS.md](https://github.co
 - **[Streaming Multi-Stage Guide](https://github.com/wq2012/SpectralCluster/blob/master/guides/STREAMING.md)** — Bounded-memory `MultiStageClusterer`, `WeightedWard` vs. `CompleteLinkage`, and latency/memory tuning.
 - **[Algorithms & Math Reference](https://github.com/wq2012/SpectralCluster/blob/master/guides/ALGORITHMS.md)** — Affinity kernels, Laplacians, exact symmetric/connected-component eigensolvers, Auto-K criteria, discretization, and hard constraint enforcement.
 - **[Full Benchmarks](https://github.com/wq2012/SpectralCluster/blob/master/guides/BENCHMARKS.md)** — Complete single-thread tables across AMI IHM/SDM, VoxConverse, adversarial constraints, streaming, general Auto-K, and `v0.2.24` vs. `v1.0.0` scaling.
-- **[Migration Guide (v0.2.x → v1.0.0)](https://github.com/wq2012/SpectralCluster/blob/master/guides/MIGRATION.md)** — Backwards-compatibility guarantees and upgrade recipes.
-- **[Changelog](https://github.com/wq2012/SpectralCluster/blob/master/CHANGELOG.md)** — Full version history from `v0.1.0` to `v1.0.0`.
+- **[Migration Guide (v0.2.x → v1.1.0)](https://github.com/wq2012/SpectralCluster/blob/master/guides/MIGRATION.md)** — Backwards-compatibility guarantees and upgrade recipes.
+- **[Changelog](https://github.com/wq2012/SpectralCluster/blob/master/CHANGELOG.md)** — Full version history from `v0.1.0` to `v1.1.0`.
 - **[API Reference (`pdoc`)](https://wq2012.github.io/SpectralCluster)** — Auto-generated module documentation.
 
 ---
@@ -139,6 +154,7 @@ Full 6-table results and methodology: **[guides/BENCHMARKS.md](https://github.co
 
 | Version | Date | Highlights |
 | :--- | :---: | :--- |
+| **[v1.1.0](https://github.com/wq2012/SpectralCluster/releases/tag/v1.1.0)** | 2027-01-02 | Pure-NumPy **VBx HMM** (`diarization_farfield`, cutting AMI SDM Auto-K DER 44% to `4.62%` / Oracle-K `3.30%`), `predict_with_enrollment`, `predict_proba` & `predict_top_k` (`0.803` overlap AUC), O(Nm) Sparse LSC (`diarization_large`, `N=50k` in `316 ms`), pluggable ANN `neighbors_fn`, vectorized `WeightedWard` (`2.68×` faster), and strided `recluster_every` streaming (`0.03 ms` med / `0.12%` flicker) |
 | **[v1.0.0](https://github.com/wq2012/SpectralCluster/releases/tag/v1.0.0)** | 2027-01-02 | Sparse vMF & `SelfTuning` affinities, `RegularizedRatio` & `AlignmentCost`, `ClusterQR`, full-graph 100% hard ML/CL constraints, `WeightedWard` streaming (Issue #50 fix), 4×–11.3× speedups, `from_preset`, `scikit-learn` estimator API, 96% test coverage, and 100% `v0.2.x` compatibility |
 | **v0.2.23 – v0.2.24** | 2026-10-28 | `pyproject.toml` / `py.typed`, `fit_predict`, `predict_with_affinity`, `IntegrationType.Smooth` default, Cannot-Link support, and `eigh` speedup |
 | **v0.2.19 – v0.2.20** | 2023-07 – 08 | Streaming `MultiStageClusterer` (`arXiv:2210.13690`) and Hungarian/OrderBased deflickering |

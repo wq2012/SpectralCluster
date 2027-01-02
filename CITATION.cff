@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: If you use SpectralCluster in your research, please cite the accompanying papers.
 title: 'SpectralCluster: Spectral Clustering for Speaker Diarization'
-version: 1.0.0
+version: 1.1.0
 license: Apache-2.0
 repository-code: https://github.com/wq2012/SpectralCluster
 url: https://google.github.io/speaker-id/publications/LstmDiarization/
