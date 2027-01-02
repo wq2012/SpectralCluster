@@ -13,7 +13,7 @@ _EIGSH_MIN_N = 400
 _SPARSE_DENSITY_THRESHOLD = 0.03
 _EIGSH_MAX_SHIFT = 4.0
 _EIGSH_TOL = 1e-7
-_EIGSH_CHECK_TOL = 1e-2
+_EIGSH_CHECK_TOL = 1e-3
 
 
 class EigenGapType(enum.Enum):
@@ -73,32 +73,75 @@ def _eigsh_largest(
   Lanczos iterations from a single starting vector can miss copies of repeated
   (or almost repeated) eigenvalues, such as the eigenvalue 1.0 that the
   normalized similarity has once for every well separated cluster. Therefore,
-  search the complement of the eigenvectors that were found until there are no
-  larger eigenvalues left in it.
+  search the orthogonal complement of the found eigenvectors with fresh
+  independent starting vectors until no larger eigenvalues remain.
   """
   n = mat.shape[0]
-  v0 = _deterministic_v0(n)
+  rng = np.random.default_rng(0)
+  v0 = rng.standard_normal(n)
   vals, vecs = sparse_linalg.eigsh(mat, k=k, which="LA", tol=_EIGSH_TOL, v0=v0)
   bound = float(np.max(np.asarray(abs(mat).sum(axis=1))))
+  if bound <= 0.0:
+    return vals, vecs
 
-  while True:
-    # This moves the known eigenvalues below all the other ones.
-    def deflated(x, vals=vals, vecs=vecs):
+  for _ in range(k):
+    # Shift known eigenvalues below all remaining eigenvalues (-2 * bound).
+    shifts = vals + 2.0 * bound
+
+    def deflated(x, shifts=shifts, vecs=vecs):
       x = np.ravel(x)
-      return mat @ x - vecs @ ((vals + 2.0 * bound) * (vecs.T @ x))
+      return mat @ x - vecs @ (shifts * (vecs.T @ x))
+
+    # Draw a fresh deterministic probe vector orthogonal to the found subspace
+    # so the deflated Krylov space is not blind to multiplicities missed by v0.
+    v_probe = rng.standard_normal(n)
+    v_probe = v_probe - vecs @ (vecs.T @ v_probe)
+    probe_norm = float(np.linalg.norm(v_probe))
+    if probe_norm <= 1e-8:
+      return vals, vecs
+    v_probe = v_probe / probe_norm
 
     operator = sparse_linalg.LinearOperator(
         (n, n), matvec=deflated, dtype=np.float64)
-    largest = sparse_linalg.eigsh(
-        operator, k=1, which="LA", return_eigenvectors=False,
-        tol=_EIGSH_CHECK_TOL, v0=v0)[0]
-    if largest <= np.min(vals) + _EIGSH_CHECK_TOL * np.max(np.abs(vals)):
+    min_val = float(np.min(vals))
+    scale_val = max(float(np.max(np.abs(vals))), 1e-12)
+    probe_vals, probe_vecs = sparse_linalg.eigsh(
+        operator, k=1, which="LA", tol=_EIGSH_CHECK_TOL, v0=v_probe)
+    largest = float(probe_vals[0])
+    if largest <= min_val + _EIGSH_CHECK_TOL * scale_val:
       return vals, vecs
-    new_val, new_vec = sparse_linalg.eigsh(
-        operator, k=1, which="LA", tol=_EIGSH_TOL, v0=v0)
+
+    # Warm-start fine refinement from the coarse Ritz vector (or accept
+    # directly if its deflated residual already meets _EIGSH_TOL).
+    v_warm = probe_vecs[:, 0]
+    v_warm = v_warm - vecs @ (vecs.T @ v_warm)
+    warm_norm = float(np.linalg.norm(v_warm))
+    v_fine = (v_warm / warm_norm) if warm_norm > 1e-8 else v_probe
+    res = deflated(v_fine) - largest * v_fine
+    if float(np.linalg.norm(res)) <= _EIGSH_TOL * max(abs(largest), 1.0):
+      new_val = largest
+      nv = v_fine
+    else:
+      fine_vals, fine_vecs = sparse_linalg.eigsh(
+          operator, k=1, which="LA", tol=_EIGSH_TOL, v0=v_fine)
+      new_val = float(fine_vals[0])
+      nv = fine_vecs[:, 0]
+
+    if new_val <= min_val + _EIGSH_TOL * scale_val:
+      return vals, vecs
+
     keep = np.argsort(-vals)[:k - 1]
+    vecs_keep = vecs[:, keep]
+    # Re-orthogonalize against kept eigenvectors to prevent drift over rounds.
+    nv = nv - vecs_keep @ (vecs_keep.T @ nv)
+    nv_norm = float(np.linalg.norm(nv))
+    if nv_norm <= 1e-8:
+      return vals, vecs
+    nv = nv / nv_norm
     vals = np.append(vals[keep], new_val)
-    vecs = np.column_stack([vecs[:, keep], new_vec])
+    vecs = np.column_stack([vecs_keep, nv])
+
+  return vals, vecs
 
 
 def compute_max_eigenvalue(
