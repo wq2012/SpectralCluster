@@ -420,6 +420,8 @@ def compute_number_of_clusters(
       elif eigengap_type == EigenGapType.NormalizedDiff:
         delta = (eigenvalues[i + 1] - eigenvalues[i]) / eig_norm
       elif eigengap_type == EigenGapType.RegularizedRatio:
+        if i == 0 and float(eigenvalues[1]) < 0.20:
+          continue
         delta = (
             (eigenvalues[i + 1] - eigenvalues[i]) /
             (max(float(eigenvalues[i]), 0.0) + reg))
