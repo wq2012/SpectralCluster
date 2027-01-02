@@ -85,6 +85,13 @@ class SpectralClusterer:
         signature as custom_distance_kmeans.run_kmeans
       random_state: random seed for k-means initialization
     """
+    if min_clusters is not None and min_clusters < 1:
+      raise ValueError("min_clusters must be >= 1")
+    if max_clusters is not None and max_clusters < 1:
+      raise ValueError("max_clusters must be >= 1")
+    if (min_clusters is not None and max_clusters is not None and
+        min_clusters > max_clusters):
+      raise ValueError("min_clusters must be <= max_clusters")
     self.min_clusters = min_clusters
     self.max_clusters = max_clusters
     if not refinement_options:
@@ -112,7 +119,8 @@ class SpectralClusterer:
   def _compute_eigenvectors_ncluster(
       self,
       affinity: np.ndarray,
-      constraint_matrix: typing.Optional[np.ndarray] = None) -> (
+      constraint_matrix: typing.Optional[np.ndarray] = None,
+      p_percentile_override: typing.Optional[float] = None) -> (
           typing.Tuple[np.ndarray, int, float]):
     """Perform eigen decomposition and estimate the number of clusters.
 
@@ -124,6 +132,8 @@ class SpectralClusterer:
       affinity: the affinity matrix of input data
       constraint_matrix: numpy array of shape (n_samples, n_samples). The
         constraint matrix with prior information
+      p_percentile_override: optional p_percentile override used during
+        AutoTune search without mutating refinement_options mid-search
 
     Returns:
       eigenvectors: sorted eigenvectors. numpy array of shape
@@ -134,8 +144,17 @@ class SpectralClusterer:
     # Perform refinement operations on the affinity matrix.
     if self.refinement_options.refinement_sequence:
       for refinement_name in self.refinement_options.refinement_sequence:
-        refinement_operator = self.refinement_options.get_refinement_operator(
-            refinement_name)
+        if (p_percentile_override is not None and
+            refinement_name == RefinementName.RowWiseThreshold):
+          refinement_operator = refinement.RowWiseThreshold(
+              p_percentile_override,
+              self.refinement_options.thresholding_soft_multiplier,
+              self.refinement_options.thresholding_type,
+              self.refinement_options.thresholding_with_binarization,
+              self.refinement_options.thresholding_preserve_diagonal)
+        else:
+          refinement_operator = self.refinement_options.get_refinement_operator(
+              refinement_name)
         affinity = refinement_operator.refine(affinity)
 
     if (self.constraint_options and
@@ -229,12 +248,23 @@ class SpectralClusterer:
       raise ValueError("affinity must be a 2D square matrix")
 
     num_embeddings = affinity.shape[0]
+    if num_embeddings == 0:
+      return np.array([], dtype=int)
+    if num_embeddings == 1:
+      return np.array([0], dtype=int)
 
     # Make single-vs-multi cluster(s) decision.
     if self.min_clusters == 1:
-      if fallback_clusterer.check_single_cluster(
+      can_check_single = True
+      if (self.fallback_options.single_cluster_condition ==
+          fallback_clusterer.SingleClusterCondition.AffinityGmmBic and
+          num_embeddings <= (
+              self.fallback_options.single_cluster_affinity_diagonal_offset +
+              1)):
+        can_check_single = False
+      if can_check_single and fallback_clusterer.check_single_cluster(
               self.fallback_options, embeddings, affinity):
-        return np.array([0] * num_embeddings)
+        return np.zeros(num_embeddings, dtype=int)
 
     # Apply constraint.
     if (self.constraint_options and
@@ -256,14 +286,16 @@ class SpectralClusterer:
       def p_percentile_to_ratio(p_percentile: float) -> (
           typing.Tuple[float, np.ndarray, int]):
         """Compute the `ratio` given a `p_percentile` value."""
-        self.refinement_options.p_percentile = p_percentile
         (eigenvectors, n_clusters,
          max_delta_norm) = self._compute_eigenvectors_ncluster(
-             affinity, constraint_matrix)
+             affinity,
+             constraint_matrix,
+             p_percentile_override=p_percentile)
+        denom = max(float(max_delta_norm), utils.EPS)
         if self.autotune.proxy == AutoTuneProxy.PercentileSqrtOverNME:
-          ratio = np.sqrt(1 - p_percentile) / max_delta_norm
+          ratio = np.sqrt(1 - p_percentile) / denom
         elif self.autotune.proxy == AutoTuneProxy.PercentileOverNME:
-          ratio = (1 - p_percentile) / max_delta_norm
+          ratio = (1 - p_percentile) / denom
         else:
           raise ValueError("Unsupported value of AutoTuneProxy")
         return ratio, eigenvectors, n_clusters
@@ -278,6 +310,9 @@ class SpectralClusterer:
 
     if self.min_clusters is not None:
       n_clusters = max(n_clusters, self.min_clusters)
+    if self.max_clusters is not None:
+      n_clusters = min(n_clusters, self.max_clusters)
+    n_clusters = max(1, min(n_clusters, num_embeddings))
 
     # Get spectral embeddings.
     spectral_embeddings = eigenvectors[:, :n_clusters]
@@ -330,6 +365,10 @@ class SpectralClusterer:
       raise ValueError("embeddings must be 2-dimensional")
 
     num_embeddings = embeddings.shape[0]
+    if num_embeddings == 0:
+      return np.array([], dtype=int)
+    if num_embeddings == 1:
+      return np.array([0], dtype=int)
 
     # Check whether we need to run fallback clusterer instead.
     if (num_embeddings <

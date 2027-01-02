@@ -120,6 +120,27 @@ class TestAutotune(unittest.TestCase):
     self.assertEqual(n_clusters, 2)
     self.assertAlmostEqual(best_p, 0.60, places=3)
 
+  def test_validation_and_non_finite_ratios(self):
+    with self.assertRaises(ValueError):
+      autotune.AutoTune(p_percentile_min=-0.1, p_percentile_max=0.9)
+    with self.assertRaises(ValueError):
+      autotune.AutoTune(p_percentile_min=0.9, p_percentile_max=0.6)
+    with self.assertRaises(ValueError):
+      autotune.AutoTune(init_search_step=0.0)
+    with self.assertRaises(ValueError):
+      autotune.AutoTune(search_level=0)
+
+    auto_tune = autotune.AutoTune(
+        p_percentile_min=0.6,
+        p_percentile_max=0.8,
+        init_search_step=0.1,
+        search_level=2)
+    eigvecs, n_clusters, best_p = auto_tune.tune(
+        lambda p: (np.inf, np.eye(3), 1))
+    self.assertEqual((3, 3), eigvecs.shape)
+    self.assertEqual(1, n_clusters)
+    self.assertAlmostEqual(0.6, best_p)
+
 
 if __name__ == "__main__":
   unittest.main()

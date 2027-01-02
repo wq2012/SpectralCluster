@@ -95,6 +95,11 @@ class TestComputeNumberOfClusters(unittest.TestCase):
           eigenvalues,
           eigengap_type="invalid")  # pytype: disable=wrong-arg-types
 
+  def test_empty_and_single_eigenvalues(self):
+    self.assertEqual((0, 0.0), utils.compute_number_of_clusters(np.array([])))
+    self.assertEqual(
+        (1, 0.0), utils.compute_number_of_clusters(np.array([1.0])))
+
 
 class TestEnforceOrderedLabels(unittest.TestCase):
   """Tests for the enforce_ordered_labels function."""
@@ -104,6 +109,10 @@ class TestEnforceOrderedLabels(unittest.TestCase):
     expected = np.array([0, 0, 1, 2, 3, 3, 1])
     result = utils.enforce_ordered_labels(labels)
     np.testing.assert_equal(expected, result)
+
+  def test_empty_array(self):
+    result = utils.enforce_ordered_labels(np.array([], dtype=int))
+    self.assertEqual((0,), result.shape)
 
 
 class TestGetClusterCentroids(unittest.TestCase):

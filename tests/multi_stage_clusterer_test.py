@@ -276,6 +276,16 @@ class TestMultiStageClusterer(unittest.TestCase):
     with self.assertRaises(ValueError):
       multi_stage_clusterer.MultiStageClusterer(main_clusterer=bad_main)
 
+    main = spectral_clusterer.SpectralClusterer()
+    with self.assertRaises(ValueError):
+      multi_stage_clusterer.MultiStageClusterer(main_clusterer=main, L=-1)
+    with self.assertRaises(ValueError):
+      multi_stage_clusterer.MultiStageClusterer(
+          main_clusterer=main, L=10, U1=5, U2=20)
+    with self.assertRaises(ValueError):
+      multi_stage_clusterer.MultiStageClusterer(
+          main_clusterer=main, L=5, U1=10, U2=10)
+
 
 if __name__ == "__main__":
   unittest.main()

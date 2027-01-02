@@ -170,6 +170,8 @@ def check_single_cluster(fallback_options: FallbackOptions,
         affinity.shape[0],
         fallback_options.single_cluster_affinity_diagonal_offset)
     affinity_values = np.expand_dims(affinity[upper_indices], 1)
+    if np.ptp(affinity_values) <= 1e-12:
+      return True
 
     # Fit GMM and compare BIC.
     gmm1 = GaussianMixture(
