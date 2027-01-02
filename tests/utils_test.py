@@ -285,6 +285,49 @@ class TestTruncatedEigensolver(unittest.TestCase):
         places=5)
 
 
+class TestRepeatedEigenvalues(unittest.TestCase):
+  """Tests that no copies of (almost) repeated eigenvalues are missed."""
+
+  def _normalized_similarity(self, n, n_clusters, coupling, seed):
+    rng = np.random.default_rng(seed)
+    labels = np.sort(
+        np.r_[np.arange(n_clusters), rng.integers(n_clusters,
+                                                  size=n - n_clusters)])
+    noise = rng.random((n, n))
+    noise = noise + noise.T
+    affinity = np.where(
+        labels[:, None] == labels[None, :], 1 - 0.15 * noise, coupling * noise)
+    np.fill_diagonal(affinity, 1.0)
+    scale = 1.0 / np.sqrt(affinity.sum(axis=1))
+    return scale[:, None] * affinity * scale[None, :]
+
+  def test_separated_clusters(self):
+    for n, n_clusters in ((380, 12), (450, 8), (450, 12), (600, 16)):
+      for coupling in (0.0, 1e-12, 1e-4):
+        for seed in range(3):
+          similarity = self._normalized_similarity(
+              n, n_clusters, coupling, seed)
+          expected = np.linalg.eigvalsh(similarity)[::-1][:n_clusters + 2]
+          for matrix in (similarity, sparse.csr_matrix(similarity)):
+            with self.subTest(
+                n=n, n_clusters=n_clusters, coupling=coupling, seed=seed,
+                is_sparse=sparse.issparse(matrix)):
+              w, v = utils.compute_sorted_eigenvectors(
+                  matrix, max_eigenvectors=n_clusters + 2)
+              np.testing.assert_allclose(w, expected, atol=1e-6)
+              np.testing.assert_allclose(
+                  v.T @ v, np.eye(n_clusters + 2), atol=1e-6)
+              np.testing.assert_allclose(similarity @ v, v * w, atol=1e-5)
+
+              # The same eigenvalues, from the other end of the Laplacian.
+              laplacian = (
+                  sparse.eye(n, format="csr") - matrix
+                  if sparse.issparse(matrix) else np.eye(n) - matrix)
+              w, _ = utils.compute_sorted_eigenvectors(
+                  laplacian, descend=False, max_eigenvectors=n_clusters + 2)
+              np.testing.assert_allclose(w, 1.0 - expected, atol=1e-6)
+
+
 class TestChainLabels(unittest.TestCase):
   """Tests for the chain_labels function."""
 
