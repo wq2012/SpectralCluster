@@ -137,6 +137,62 @@ class TestGetClusterCentroids(unittest.TestCase):
 
     np.testing.assert_equal(expected, centroids)
 
+  def test_get_weighted_centroids(self):
+    embeddings = np.array([[0.0, 0.0], [10.0, 20.0], [3.0, 6.0]])
+    labels = np.array([0, 0, 1])
+    weights = np.array([3.0, 1.0, 2.0])
+    centroids = utils.get_cluster_centroids(embeddings, labels, weights=weights)
+    expected = np.array([[2.5, 5.0], [3.0, 6.0]])
+    np.testing.assert_allclose(expected, centroids)
+
+
+class TestTruncatedEigensolver(unittest.TestCase):
+  """Tests for truncated symmetric eigensolver parity."""
+
+  def test_truncated_parity_evr_and_eigsh(self):
+    rng = np.random.default_rng(42)
+    for n in (150, 450):
+      centers = rng.normal(size=(4, 16))
+      y = rng.integers(0, 4, size=n)
+      x = centers[y] + 0.25 * rng.normal(size=(n, 16))
+      aff = utils.compute_affinity_matrix(x)
+      # Descending parity (Affinity).
+      w_full, _ = utils.compute_sorted_eigenvectors(aff, descend=True)
+      w_trunc, v_trunc = utils.compute_sorted_eigenvectors(
+          aff, descend=True, max_eigenvectors=6)
+      self.assertEqual((6,), w_trunc.shape)
+      self.assertEqual((n, 6), v_trunc.shape)
+      np.testing.assert_allclose(w_full[:6], w_trunc, atol=1e-10)
+
+      # Ascending parity (Normalized Laplacian) + compute_max_eigenvalue.
+      deg = np.sum(aff, axis=1)
+      inv_sd = 1.0 / (np.sqrt(deg) + utils.EPS)
+      lap = inv_sd[:, None] * (np.diag(deg) - aff) * inv_sd[None, :]
+      lap = 0.5 * (lap + lap.T)
+      w_lfull, _ = utils.compute_sorted_eigenvectors(lap, descend=False)
+      w_ltrunc, v_ltrunc = utils.compute_sorted_eigenvectors(
+          lap, descend=False, max_eigenvectors=6)
+      self.assertEqual((6,), w_ltrunc.shape)
+      self.assertEqual((n, 6), v_ltrunc.shape)
+      np.testing.assert_allclose(w_lfull[:6], w_ltrunc, atol=1e-10)
+      max_ev = utils.compute_max_eigenvalue(lap)
+      self.assertAlmostEqual(float(w_lfull[-1]), max_ev, places=8)
+
+      # NormalizedDiff parity with max_eigenvalue.
+      k_full, g_full = utils.compute_number_of_clusters(
+          w_lfull,
+          max_clusters=5,
+          eigengap_type=utils.EigenGapType.NormalizedDiff,
+          descend=False)
+      k_trunc, g_trunc = utils.compute_number_of_clusters(
+          w_ltrunc,
+          max_clusters=5,
+          eigengap_type=utils.EigenGapType.NormalizedDiff,
+          descend=False,
+          max_eigenvalue=max_ev)
+      self.assertEqual(k_full, k_trunc)
+      self.assertAlmostEqual(g_full, g_trunc, places=8)
+
 
 class TestChainLabels(unittest.TestCase):
   """Tests for the chain_labels function."""

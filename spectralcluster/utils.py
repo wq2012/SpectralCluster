@@ -2,9 +2,15 @@
 
 import enum
 import numpy as np
+from scipy import linalg
+from scipy import sparse
+from scipy.sparse import linalg as sparse_linalg
 import typing
 
 EPS = 1e-10
+_TRUNCATED_MIN_N = 128
+_EIGSH_MIN_N = 400
+_SPARSE_DENSITY_THRESHOLD = 0.30
 
 
 class EigenGapType(enum.Enum):
@@ -41,19 +47,101 @@ def compute_affinity_matrix(embeddings: np.ndarray) -> np.ndarray:
   return affinity
 
 
+def compute_max_eigenvalue(input_matrix: np.ndarray) -> float:
+  """Compute the largest real eigenvalue of a square matrix.
+
+  Uses Lanczos (eigsh) for large symmetric matrices and falls back to
+  scipy.linalg.eigh / np.linalg.eig when needed.
+
+  Args:
+    input_matrix: 2D square matrix of shape (M, M)
+
+  Returns:
+    largest real eigenvalue as float
+  """
+  n = input_matrix.shape[0]
+  if n == 0:
+    return 0.0
+  if (np.isrealobj(input_matrix) and
+      np.all(np.isfinite(input_matrix)) and
+      np.allclose(input_matrix, input_matrix.T)):
+    if n >= _EIGSH_MIN_N:
+      try:
+        mat = (
+            sparse.csr_matrix(input_matrix)
+            if np.count_nonzero(input_matrix) < (
+                _SPARSE_DENSITY_THRESHOLD * n * n)
+            else input_matrix)
+        v0 = np.ones(n, dtype=np.float64)
+        vals = sparse_linalg.eigsh(
+            mat, k=1, which="LA", return_eigenvectors=False, v0=v0)
+        return float(vals[0])
+      except (sparse_linalg.ArpackError, ValueError, RuntimeError):
+        pass
+    vals = linalg.eigh(
+        input_matrix,
+        subset_by_index=[n - 1, n - 1],
+        eigvals_only=True,
+        driver="evr")
+    return float(vals[0])
+  vals = np.linalg.eigvals(input_matrix).real
+  return float(np.max(vals))
+
+
+def _truncated_symmetric_eigh(
+    input_matrix: np.ndarray,
+    k: int,
+    descend: bool) -> typing.Tuple[np.ndarray, np.ndarray]:
+  """Compute top-k or bottom-k eigenpairs of a real symmetric matrix."""
+  n = input_matrix.shape[0]
+  if n >= _EIGSH_MIN_N:
+    try:
+      is_sparse = (
+          np.count_nonzero(input_matrix) < _SPARSE_DENSITY_THRESHOLD * n * n)
+      v0 = np.ones(n, dtype=np.float64)
+      if descend:
+        mat = sparse.csr_matrix(input_matrix) if is_sparse else input_matrix
+        vals, vecs = sparse_linalg.eigsh(mat, k=k, which="LA", v0=v0)
+        return vals, vecs
+      # Shift so smallest eigenvalues of M become largest eigenvalues of S.
+      shift = float(np.max(np.sum(np.abs(input_matrix), axis=1))) + 1.0
+      if is_sparse:
+        shifted = (
+            sparse.eye(n, format="csr", dtype=np.float64) * shift -
+            sparse.csr_matrix(input_matrix))
+      else:
+        shifted = -np.asarray(input_matrix, dtype=np.float64)
+        shifted[np.diag_indices(n)] += shift
+      vals_s, vecs = sparse_linalg.eigsh(shifted, k=k, which="LA", v0=v0)
+      return shift - vals_s, vecs
+    except (sparse_linalg.ArpackError, ValueError, RuntimeError):
+      pass
+
+  if descend:
+    subset = [n - k, n - 1]
+  else:
+    subset = [0, k - 1]
+  return linalg.eigh(input_matrix, subset_by_index=subset, driver="evr")
+
+
 def compute_sorted_eigenvectors(
     input_matrix: np.ndarray,
-    descend: bool = True) -> typing.Tuple[np.ndarray, np.ndarray]:
+    descend: bool = True,
+    max_eigenvectors: typing.Optional[int] = None) -> (
+        typing.Tuple[np.ndarray, np.ndarray]):
   """Sort eigenvectors by the real part of eigenvalues.
 
   Args:
     input_matrix: the matrix to perform eigen analysis with shape (M, M)
     descend: sort eigenvalues in a descending order. Default is True
+    max_eigenvectors: optional upper bound on the number of eigenpairs to
+      compute. When set on large symmetric matrices, uses a truncated solver
+      for significant speedups while preserving mathematical equivalence
 
   Returns:
-    w: sorted eigenvalues of shape (M,)
-    v: sorted eigenvectors, where v[:, i] corresponds to ith largest
-       eigenvalue
+    w: sorted eigenvalues of shape (K,) where K <= M
+    v: sorted eigenvectors of shape (M, K), where v[:, i] corresponds to the
+       ith eigenvalue
 
   Raises:
     TypeError: if input_matrix is not a numpy array
@@ -66,11 +154,22 @@ def compute_sorted_eigenvectors(
   if input_matrix.shape[0] != input_matrix.shape[1]:
     raise ValueError("input_matrix must be a square matrix")
 
-  # Eigen decomposition: use eigh if real and symmetric, otherwise eig.
+  n = input_matrix.shape[0]
+  use_truncated = (
+      max_eigenvectors is not None and
+      0 < max_eigenvectors < n and
+      n >= _TRUNCATED_MIN_N and
+      max_eigenvectors <= n // 3)
+
+  # Eigen decomposition: use eigh/eigsh if real and symmetric, otherwise eig.
   if (np.isrealobj(input_matrix) and
       np.all(np.isfinite(input_matrix)) and
       np.allclose(input_matrix, input_matrix.T)):
-    eigenvalues, eigenvectors = np.linalg.eigh(input_matrix)
+    if use_truncated:
+      eigenvalues, eigenvectors = _truncated_symmetric_eigh(
+          input_matrix, int(max_eigenvectors), descend)
+    else:
+      eigenvalues, eigenvectors = np.linalg.eigh(input_matrix)
   else:
     eigenvalues, eigenvectors = np.linalg.eig(input_matrix)
     eigenvalues = eigenvalues.real
@@ -84,15 +183,20 @@ def compute_sorted_eigenvectors(
   # Re-order.
   w = eigenvalues[index_array]
   v = eigenvectors[:, index_array]
+  if max_eigenvectors is not None and max_eigenvectors < w.shape[0]:
+    w = w[:max_eigenvectors]
+    v = v[:, :max_eigenvectors]
   return w, v
 
 
-def compute_number_of_clusters(eigenvalues: np.ndarray,
-                               max_clusters: typing.Optional[int] = None,
-                               stop_eigenvalue: float = 1e-2,
-                               eigengap_type: EigenGapType = EigenGapType.Ratio,
-                               descend: bool = True,
-                               eps: float = EPS) -> typing.Tuple[int, float]:
+def compute_number_of_clusters(
+    eigenvalues: np.ndarray,
+    max_clusters: typing.Optional[int] = None,
+    stop_eigenvalue: float = 1e-2,
+    eigengap_type: EigenGapType = EigenGapType.Ratio,
+    descend: bool = True,
+    eps: float = EPS,
+    max_eigenvalue: typing.Optional[float] = None) -> typing.Tuple[int, float]:
   """Compute number of clusters using EigenGap principle.
 
   Use maximum EigenGap principle to find the number of clusters.
@@ -104,6 +208,8 @@ def compute_number_of_clusters(eigenvalues: np.ndarray,
     eigengap_type: the type of the eigengap computation
     descend: sort eigenvalues in a descending order. Default is True
     eps: a small value for numerical stability
+    max_eigenvalue: optional largest eigenvalue of the full spectrum for
+      NormalizedDiff when eigenvalues is truncated
 
   Returns:
     max_delta_index: number of clusters as an integer
@@ -120,6 +226,9 @@ def compute_number_of_clusters(eigenvalues: np.ndarray,
   range_end = len(eigenvalues)
   if max_clusters and max_clusters + 1 < range_end:
     range_end = max_clusters + 1
+  eig_norm = float(
+      max_eigenvalue if max_eigenvalue is not None else np.max(eigenvalues))
+  eig_norm = max(eig_norm, eps)
 
   if not descend:
     # The first eigen value is always 0 in an ascending order
@@ -127,8 +236,7 @@ def compute_number_of_clusters(eigenvalues: np.ndarray,
       if eigengap_type == EigenGapType.Ratio:
         delta = eigenvalues[i + 1] / (eigenvalues[i] + eps)
       elif eigengap_type == EigenGapType.NormalizedDiff:
-        delta = (eigenvalues[i + 1] - eigenvalues[i]) / np.maximum(
-            np.max(eigenvalues), eps)
+        delta = (eigenvalues[i + 1] - eigenvalues[i]) / eig_norm
       else:
         raise ValueError("Unsupported eigengap_type")
       if delta > max_delta:
@@ -141,15 +249,14 @@ def compute_number_of_clusters(eigenvalues: np.ndarray,
       if eigengap_type == EigenGapType.Ratio:
         delta = eigenvalues[i - 1] / (eigenvalues[i] + eps)
       elif eigengap_type == EigenGapType.NormalizedDiff:
-        delta = (eigenvalues[i - 1] - eigenvalues[i]) / np.maximum(
-            np.max(eigenvalues), eps)
+        delta = (eigenvalues[i - 1] - eigenvalues[i]) / eig_norm
       else:
         raise ValueError("Unsupported eigengap_type")
       if delta > max_delta:
         max_delta = delta
         max_delta_index = i
 
-  return max_delta_index, max_delta
+  return max_delta_index, float(max_delta)
 
 
 def enforce_ordered_labels(labels: np.ndarray) -> np.ndarray:
@@ -168,43 +275,47 @@ def enforce_ordered_labels(labels: np.ndarray) -> np.ndarray:
   """
   if labels.size == 0:
     return labels.copy()
-  new_labels = labels.copy()
-  max_label = -1
-  label_map = {}
-  for element in labels.tolist():
-    if element not in label_map:
-      max_label += 1
-      label_map[element] = max_label
-  for key in label_map:
-    new_labels[labels == key] = label_map[key]
-  return new_labels
+  _, first_idx, inverse = np.unique(
+      labels, return_index=True, return_inverse=True)
+  order = np.argsort(first_idx)
+  rank = np.empty_like(order)
+  rank[order] = np.arange(len(order))
+  return rank[inverse].astype(labels.dtype, copy=False)
 
 
 def get_cluster_centroids(
-    embeddings: np.ndarray, labels: np.ndarray
-    ) -> np.ndarray:
+    embeddings: np.ndarray,
+    labels: np.ndarray,
+    weights: typing.Optional[np.ndarray] = None) -> np.ndarray:
   """Get the centroids of each cluster from the embeddings.
 
   Args:
     embeddings: numpy array of shape (n_samples, n_features)
     labels: numpy array of shape (n_samples, )
+    weights: optional positive weights of shape (n_samples, ) for computing
+      weighted cluster centroids
 
   Returns:
     numpy array of shape (n_clusters, n_features)
   """
-  n_clusters = max(labels) + 1
-  centroids = []
-  for i in range(n_clusters):
-    cluster_embeddings = embeddings[labels == i, :]
-    cluster_centroid = np.mean(cluster_embeddings, axis=0)
-    centroids.append(cluster_centroid)
-  return np.stack(centroids)
+  labels_int = np.asarray(labels, dtype=np.intp)
+  n_clusters = int(labels_int.max()) + 1
+  if weights is None:
+    counts = np.bincount(labels_int, minlength=n_clusters).astype(np.float64)
+    sums = np.zeros((n_clusters, embeddings.shape[1]), dtype=np.float64)
+    np.add.at(sums, labels_int, embeddings)
+    return sums / np.maximum(counts[:, None], 1.0)
+  weights_arr = np.asarray(weights, dtype=np.float64)
+  weight_sums = np.bincount(
+      labels_int, weights=weights_arr, minlength=n_clusters)
+  sums = np.zeros((n_clusters, embeddings.shape[1]), dtype=np.float64)
+  np.add.at(sums, labels_int, embeddings * weights_arr[:, None])
+  return sums / np.maximum(weight_sums[:, None], EPS)
 
 
 def chain_labels(
     pre_labels: typing.Optional[np.ndarray],
-    main_labels: np.ndarray
-    ) -> np.ndarray:
+    main_labels: np.ndarray) -> np.ndarray:
   """Chain the results with pre-clusterer.
 
   Args:
@@ -215,16 +326,15 @@ def chain_labels(
   Returns:
     final labels of shape (n_samples, )
 
-  ValueError: if main_labels has wrong shape
+  Raises:
+    ValueError: if main_labels has wrong shape
   """
   if pre_labels is None:
     return main_labels
-  U1 = int(max(pre_labels) + 1)
+  pre_int = np.asarray(pre_labels, dtype=np.intp)
+  U1 = int(pre_int.max()) + 1
   if U1 != main_labels.shape[0]:
     raise ValueError(
-      "pre_labels has {} values while main_labels has {} rows.".format(
-          U1, main_labels.shape[0]))
-  final_labels = np.zeros(pre_labels.shape)
-  for i in range(U1):
-    final_labels[pre_labels == i] = main_labels[i]
-  return final_labels
+        "pre_labels has {} values while main_labels has {} rows.".format(
+            U1, main_labels.shape[0]))
+  return main_labels[pre_int]

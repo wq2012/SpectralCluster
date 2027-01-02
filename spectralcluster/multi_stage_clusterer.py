@@ -16,6 +16,7 @@ from sklearn.cluster import AgglomerativeClustering
 from spectralcluster import fallback_clusterer
 from spectralcluster import spectral_clusterer
 from spectralcluster import utils
+import typing
 
 
 class Deflicker(enum.Enum):
@@ -68,7 +69,10 @@ class MultiStageClusterer:
       L: int = 50,
       U1: int = 100,
       U2: int = 600,
-      deflicker: Deflicker = Deflicker.NoDeflicker
+      deflicker: Deflicker = Deflicker.NoDeflicker,
+      weighted_compression: bool = False,
+      constraint_threshold: float = 1.0,
+      turn_only_single_speaker: bool = False,
   ):
     if L < 0:
       raise ValueError("L must be >= 0")
@@ -77,6 +81,9 @@ class MultiStageClusterer:
     if U2 <= U1:
       raise ValueError("U2 must be > U1")
     self.deflicker = deflicker
+    self.weighted_compression = weighted_compression
+    self.constraint_threshold = constraint_threshold
+    self.turn_only_single_speaker = turn_only_single_speaker
 
     # Main clusterer.
     self.main = copy.copy(main_clusterer)
@@ -113,10 +120,31 @@ class MultiStageClusterer:
 
     self.reset()
 
+  @property
+  def cache(self) -> typing.Optional[np.ndarray]:
+    """Current cached embeddings/centroids view of shape (n_cached, dim)."""
+    if self._cache_buf is None or self._cache_len == 0:
+      return None
+    return self._cache_buf[:self._cache_len]
+
+  @cache.setter
+  def cache(self, value: typing.Optional[np.ndarray]):
+    if value is None:
+      self._cache_buf = None
+      self._cache_len = 0
+      return
+    arr = np.atleast_2d(value)
+    cap = max(self.U2, arr.shape[0])
+    self._cache_buf = np.empty((cap, arr.shape[1]), dtype=arr.dtype)
+    self._cache_buf[:arr.shape[0]] = arr
+    self._cache_len = arr.shape[0]
+
   def reset(self):
     """Reset cached streaming state."""
-    # All cached centroids.
-    self.cache = None
+    # Pre-allocated buffer for cached centroids.
+    self._cache_buf: typing.Optional[np.ndarray] = None
+    self._cache_len: int = 0
+    self._cache_weights: typing.Optional[np.ndarray] = None
 
     # Number of clustered embeddings.
     self.num_embeddings = 0
@@ -127,46 +155,183 @@ class MultiStageClusterer:
 
     self.previous_output = None
 
+    # Optional streaming speaker-turn constraint state.
+    self._has_turn_scores = False
+    self._any_speaker_turn = False
+    self._last_cache_idx = -1
+    self._cache_constraints: typing.Optional[np.ndarray] = None
+
+  def _append_cache(self, embedding: np.ndarray):
+    """Append a single embedding to the pre-allocated cache buffer."""
+    vec = np.asarray(embedding).reshape(-1)
+    if self._cache_buf is None:
+      dtype = np.result_type(vec.dtype, np.float64)
+      self._cache_buf = np.empty((self.U2, vec.shape[0]), dtype=dtype)
+      self._cache_weights = np.ones(self.U2, dtype=np.float64)
+      self._cache_len = 0
+    elif self._cache_len >= self._cache_buf.shape[0]:
+      new_cap = max(self.U2, self._cache_buf.shape[0] * 2)
+      new_buf = np.empty(
+          (new_cap, self._cache_buf.shape[1]), dtype=self._cache_buf.dtype)
+      new_buf[:self._cache_len] = self._cache_buf[:self._cache_len]
+      self._cache_buf = new_buf
+      if self._cache_weights is not None:
+        new_w = np.ones(new_cap, dtype=np.float64)
+        new_w[:self._cache_len] = self._cache_weights[:self._cache_len]
+        self._cache_weights = new_w
+    self._cache_buf[self._cache_len] = vec
+    if self._cache_weights is not None:
+      self._cache_weights[self._cache_len] = 1.0
+    self._cache_len += 1
+
+  def _update_constraints_on_append(
+      self,
+      speaker_turn_score: typing.Optional[float]):
+    """Record pairwise Must-Link / Cannot-Link constraint with previous turn."""
+    if speaker_turn_score is None:
+      return
+    if speaker_turn_score < 0:
+      raise ValueError("Speaker turn score must be larger or equal to 0.")
+    self._has_turn_scores = True
+    if self._cache_constraints is None:
+      self._cache_constraints = np.zeros((self.U2, self.U2), dtype=np.float64)
+    cur_idx = self._cache_len - 1
+    if cur_idx >= self._cache_constraints.shape[0]:
+      new_cap = max(self.U2, cur_idx + 1)
+      new_mat = np.zeros((new_cap, new_cap), dtype=np.float64)
+      old_n = self._cache_constraints.shape[0]
+      new_mat[:old_n, :old_n] = self._cache_constraints
+      self._cache_constraints = new_mat
+    if self.num_embeddings == 1:
+      self._last_cache_idx = cur_idx
+      return
+    if speaker_turn_score > self.constraint_threshold:
+      self._any_speaker_turn = True
+      val = -1.0
+    elif speaker_turn_score == 0:
+      val = 1.0
+    else:
+      val = 0.0
+    if (val != 0.0 and self._last_cache_idx >= 0 and
+        self._last_cache_idx != cur_idx):
+      self._cache_constraints[self._last_cache_idx, cur_idx] = val
+      self._cache_constraints[cur_idx, self._last_cache_idx] = val
+    self._last_cache_idx = cur_idx
+
+  def _compress_constraints(
+      self,
+      pre_labels: np.ndarray,
+      n_centroids: int) -> typing.Optional[np.ndarray]:
+    """Project cache-level pairwise constraints onto U1 pre-cluster centroids.
+    """
+    if self._cache_constraints is None or not self._has_turn_scores:
+      return None
+    sub = self._cache_constraints[:self._cache_len, :self._cache_len]
+    if not np.any(sub):
+      return np.zeros((n_centroids, n_centroids), dtype=np.float64)
+    # Build (n_centroids, n_cache) membership indicator and aggregate scores.
+    membership = np.zeros((n_centroids, self._cache_len), dtype=np.float64)
+    membership[pre_labels, np.arange(self._cache_len)] = 1.0
+    agg = membership @ sub @ membership.T
+    np.fill_diagonal(agg, 0.0)
+    return np.clip(agg, -1.0, 1.0)
+
   def streaming_predict(
       self,
-      embedding: np.ndarray
+      embedding: np.ndarray,
+      speaker_turn_score: typing.Optional[float] = None,
   ) -> np.ndarray:
     """A streaming prediction function.
 
     Note that this is not a simple online prediction class. It not only
     predicts the label of the next input, but also makes corrections to
     previously predicted labels.
+
+    Args:
+      embedding: 1D array of shape (n_features,) or 2D array of shape
+        (1, n_features)
+      speaker_turn_score: optional non-negative speaker turn confidence score
+        between the previous embedding and this embedding (see
+        ``ConstraintMatrix``). When provided and ``main_clusterer`` has
+        ``constraint_options``, pairwise turn constraints are propagated into
+        streaming clustering.
+
+    Returns:
+      final_labels: cluster label sequence of shape (num_embeddings,)
     """
     self.num_embeddings += 1
+    self._append_cache(embedding)
+    self._update_constraints_on_append(speaker_turn_score)
 
     # First input.
     if self.num_embeddings == 1:
-      self.cache = np.atleast_2d(embedding)
       final_labels = np.array([0])
       self.previous_output = final_labels
       return final_labels
 
-    self.cache = np.vstack([self.cache, embedding])
+    # Optional Stage 0 shortcut from arXiv:2210.13690 Section 3.1:
+    # if turn scores are supplied and no turn has been detected yet, output
+    # a single speaker immediately.
+    if (self.turn_only_single_speaker and self._has_turn_scores and
+        not self._any_speaker_turn):
+      final_labels = np.zeros(self.num_embeddings, dtype=int)
+      self.previous_output = final_labels
+      return final_labels
+
+    cache_view = self.cache
+    assert cache_view is not None
+    use_constraints = (
+        self._has_turn_scores and self.main.constraint_options is not None)
 
     # Using fallback or main clusterer only.
     if self.num_embeddings <= self.U1:
-      final_labels = self.main.predict(self.cache)
+      c_mat = (
+          self._cache_constraints[:self._cache_len, :self._cache_len]
+          if (use_constraints and self._cache_constraints is not None)
+          else None)
+      final_labels = self.main.predict(cache_view, constraint_matrix=c_mat)
     else:
       # Run pre-clusterer.
       if self.compression_labels is not None:
         self.compression_labels = np.append(
-            self.compression_labels, max(self.compression_labels) + 1)
-      pre_labels = self.pre.fit_predict(self.cache)
-      pre_centroids = utils.get_cluster_centroids(self.cache, pre_labels)
-      main_labels = self.main.predict(pre_centroids)
+            self.compression_labels, int(self.compression_labels.max()) + 1)
+      pre_labels = self.pre.fit_predict(cache_view)
+      active_weights = (
+          self._cache_weights[:self._cache_len]
+          if (self.weighted_compression and self._cache_weights is not None)
+          else None)
+      pre_centroids = utils.get_cluster_centroids(
+          cache_view, pre_labels, weights=active_weights)
+      c_mat = (
+          self._compress_constraints(pre_labels, pre_centroids.shape[0])
+          if use_constraints else None)
+      main_labels = self.main.predict(pre_centroids, constraint_matrix=c_mat)
 
       final_labels = utils.chain_labels(
           self.compression_labels,
           utils.chain_labels(pre_labels, main_labels))
 
       # Dynamic compression.
-      if self.cache.shape[0] == self.U2:
-        self.cache = pre_centroids
+      if self._cache_len == self.U2:
+        n_c = pre_centroids.shape[0]
+        self._cache_buf[:n_c] = pre_centroids
+        if self._cache_weights is not None:
+          if self.weighted_compression:
+            new_w = np.bincount(
+                pre_labels,
+                weights=self._cache_weights[:self._cache_len],
+                minlength=n_c)
+            self._cache_weights[:n_c] = new_w
+          else:
+            self._cache_weights[:n_c] = 1.0
+        if self._cache_constraints is not None and self._has_turn_scores:
+          comp_c = self._compress_constraints(pre_labels, n_c)
+          self._cache_constraints.fill(0.0)
+          if comp_c is not None:
+            self._cache_constraints[:n_c, :n_c] = comp_c
+          if self._last_cache_idx >= 0:
+            self._last_cache_idx = int(pre_labels[self._last_cache_idx])
+        self._cache_len = n_c
         self.compression_labels = utils.chain_labels(
             self.compression_labels, pre_labels)
 
@@ -181,3 +346,38 @@ class MultiStageClusterer:
 
     self.previous_output = final_labels
     return final_labels
+
+  def streaming_predict_sequence(
+      self,
+      embeddings: np.ndarray,
+      speaker_turn_scores: typing.Optional[typing.Sequence[float]] = None,
+      reset: bool = True,
+  ) -> np.ndarray:
+    """Stream an entire sequence of embeddings and return final labels.
+
+    Args:
+      embeddings: 2D array of shape (n_samples, n_features)
+      speaker_turn_scores: optional sequence of length n_samples
+      reset: whether to reset streaming state before processing
+
+    Returns:
+      final_labels: cluster labels of shape (n_samples,)
+    """
+    if not isinstance(embeddings, np.ndarray) or len(embeddings.shape) != 2:
+      raise ValueError("embeddings must be a 2D numpy array")
+    if (speaker_turn_scores is not None and
+        len(speaker_turn_scores) != embeddings.shape[0]):
+      raise ValueError(
+          "speaker_turn_scores must have the same length as embeddings")
+    if reset:
+      self.reset()
+    if embeddings.shape[0] == 0:
+      return np.array([], dtype=int)
+    labels = np.array([], dtype=int)
+    for i in range(embeddings.shape[0]):
+      score = (
+          None
+          if speaker_turn_scores is None
+          else float(speaker_turn_scores[i]))
+      labels = self.streaming_predict(embeddings[i], speaker_turn_score=score)
+    return labels

@@ -181,6 +181,45 @@ class RowWiseThreshold(AffinityRefinementOperation):
     self.thresholding_with_binarization = thresholding_with_binarization
     self.thresholding_preserve_diagonal = thresholding_preserve_diagonal
 
+  def _apply_threshold(
+      self,
+      refined_affinity: np.ndarray,
+      is_smaller: np.ndarray) -> np.ndarray:
+    """Apply soft/hard thresholding and optional binarization."""
+    if self.thresholding_with_binarization:
+      # For values larger than the threshold, we binarize them to 1.
+      refined_affinity = np.where(
+          is_smaller, refined_affinity * self.multiplier, 1.0)
+    else:
+      refined_affinity = np.where(
+          is_smaller, refined_affinity * self.multiplier, refined_affinity)
+    if self.thresholding_preserve_diagonal:
+      np.fill_diagonal(refined_affinity, 1.0)
+    return refined_affinity
+
+  def refine_with_sorted_rows(
+      self,
+      affinity: np.ndarray,
+      sorted_rows: np.ndarray) -> np.ndarray:
+    """Fast Percentile thresholding using pre-sorted rows (for AutoTune)."""
+    self.check_input(affinity)
+    refined_affinity = np.copy(affinity)
+    if self.thresholding_preserve_diagonal:
+      np.fill_diagonal(refined_affinity, 0.0)
+    n_cols = sorted_rows.shape[1]
+    pos = self.p_percentile * (n_cols - 1)
+    lo = int(np.floor(pos))
+    hi = int(np.ceil(pos))
+    frac = pos - lo
+    if lo == hi:
+      row_percentile = sorted_rows[:, lo:lo + 1]
+    else:
+      row_percentile = (
+          sorted_rows[:, lo:lo + 1] * (1.0 - frac) +
+          sorted_rows[:, hi:hi + 1] * frac)
+    is_smaller = refined_affinity < row_percentile
+    return self._apply_threshold(refined_affinity, is_smaller)
+
   def refine(self, affinity: np.ndarray) -> np.ndarray:
     self.check_input(affinity)
     refined_affinity = np.copy(affinity)
@@ -199,17 +238,7 @@ class RowWiseThreshold(AffinityRefinementOperation):
       is_smaller = refined_affinity < row_percentile
     else:
       raise ValueError("Unsupported thresholding_type")
-    if self.thresholding_with_binarization:
-      # For values larger than the threshold, we binarize them to 1
-      refined_affinity = (np.ones_like(
-          (refined_affinity)) * np.invert(is_smaller)) + (
-              refined_affinity * self.multiplier * is_smaller)
-    else:
-      refined_affinity = (refined_affinity * np.invert(is_smaller)) + (
-          refined_affinity * self.multiplier * is_smaller)
-    if self.thresholding_preserve_diagonal:
-      np.fill_diagonal(refined_affinity, 1.0)
-    return refined_affinity
+    return self._apply_threshold(refined_affinity, is_smaller)
 
 
 class Symmetrize(AffinityRefinementOperation):

@@ -172,6 +172,30 @@ class TestConstraintPropagation(unittest.TestCase):
         affinity, np.zeros((4, 4)))
     np.testing.assert_allclose(adj_zero, affinity)
 
+  def test_cholesky_parity_with_matrix_inverse(self):
+    rng = np.random.default_rng(123)
+    x = rng.normal(size=(40, 8))
+    x /= np.linalg.norm(x, axis=1, keepdims=True)
+    affinity = 0.5 * (x @ x.T + 1.0)
+    z = np.zeros((40, 40))
+    for i in range(39):
+      z[i, i + 1] = 1.0 if i % 3 == 0 else -1.0
+      z[i + 1, i] = z[i, i + 1]
+    alpha = 0.4
+    # Reference closed form with np.linalg.inv.
+    deg = np.sum(affinity, axis=1)
+    dn = 1.0 / (np.sqrt(deg) + constraint.EPS)
+    a_norm = dn[:, None] * affinity * dn[None, :]
+    inv_m = np.linalg.inv(np.eye(40) - alpha * a_norm)
+    q_ref = ((1.0 - alpha) ** 2) * inv_m.dot(z).dot(inv_m)
+    expected = np.where(
+        q_ref > 0,
+        1.0 - (1.0 - q_ref) * (1.0 - affinity),
+        (1.0 + q_ref) * affinity)
+    actual = constraint.ConstraintPropagation(
+        alpha=alpha, normalize=False).adjust_affinity(affinity, z)
+    np.testing.assert_allclose(expected, actual, atol=1e-11)
+
 
 class TestConstraintMatrix(unittest.TestCase):
   """Tests for the ConstraintMatrix class."""
