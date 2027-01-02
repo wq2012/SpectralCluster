@@ -1,6 +1,7 @@
 import unittest
 
 import numpy as np
+from scipy import sparse
 from spectralcluster import laplacian
 from spectralcluster import utils
 
@@ -60,6 +61,23 @@ class TestComputeLaplacian(unittest.TestCase):
           result = laplacian.compute_laplacian(affinity, kind)
           self.assertEqual(result.dtype, expected.dtype)
           np.testing.assert_array_equal(result, expected)
+
+  def test_sparse_laplacians_match_dense(self):
+    matrix = np.array([[3, 4], [-4, 3], [6, 8], [-3, -4]], dtype=np.float64)
+    affinity = utils.compute_affinity_matrix(matrix)
+    aff_sp = sparse.csr_matrix(affinity)
+    for kind in (
+        LaplacianType.Affinity,
+        LaplacianType.Unnormalized,
+        LaplacianType.RandomWalk,
+        LaplacianType.GraphCut,
+    ):
+      with self.subTest(kind=kind):
+        dense_res = laplacian.compute_laplacian(affinity, kind)
+        sparse_res = laplacian.compute_laplacian(aff_sp, kind)
+        self.assertTrue(sparse.issparse(sparse_res))
+        assert isinstance(sparse_res, sparse.spmatrix)
+        np.testing.assert_allclose(dense_res, sparse_res.toarray(), atol=1e-12)
 
   def test_invalid_laplacian_type(self):
     affinity = np.eye(3)

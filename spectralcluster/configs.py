@@ -285,8 +285,8 @@ def make_clusterer(preset: str = "diarization", **overrides) -> (
   else:
     raise ValueError(
         "Unknown preset '{}'. Choose from: 'diarization', "
-        "'diarization_constrained', 'general', 'icassp2018', "
-        "'turntodiarize', 'nme2019'.".format(preset))
+        "'diarization_constrained', 'diarization_hard_constrained', "
+        "'general', 'icassp2018', 'turntodiarize', 'nme2019'.".format(preset))
   kwargs.update(overrides)
   return SpectralClusterer(**kwargs)
 

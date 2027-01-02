@@ -287,6 +287,55 @@ class TestHardConstraintsAndSparseIntegration(unittest.TestCase):
       for b in nbs:
         self.assertNotEqual(labels[a], labels[b])
 
+    # Empty input and K=1 with CL edge.
+    empty_labels = constraint.assign_with_cannot_link(
+        np.zeros((0, 2)), [], n_clusters=2)
+    self.assertIsNotNone(empty_labels)
+    assert empty_labels is not None
+    self.assertEqual((0,), empty_labels.shape)
+    self.assertIsNone(
+        constraint.assign_with_cannot_link(u[:, :1], cl_adj, n_clusters=1))
+
+    # Stage 2 DSATUR + Stage 3 backtracking coverage:
+    # 5-cycle + 2 unconstrained nodes starting with all-0 init labels forces
+    # Stage 1 to stall or hand off cleanly, and a 3-colorable 6-node graph
+    # exercises DSATUR + unconstrained assignment.
+    init_all_zero = np.zeros(8, dtype=int)
+    labels_s2 = constraint.assign_with_cannot_link(
+        u, cl_adj, n_clusters=3, init_labels=init_all_zero,
+        node_weights=np.arange(1, 9, dtype=np.float64))
+    self.assertIsNotNone(labels_s2)
+    assert labels_s2 is not None
+    for a, nbs in enumerate(cl_adj):
+      for b in nbs:
+        self.assertNotEqual(labels_s2[a], labels_s2[b])
+
+    # Direct backtracking test on 3-colorable 6-node prism graph.
+    prism_adj = [
+        {1, 2, 3}, {0, 2, 4}, {0, 1, 5},
+        {0, 4, 5}, {1, 3, 5}, {2, 3, 4},
+    ]
+    bt = constraint._backtrack_cl_color(
+        list(range(6)), prism_adj, np.zeros((6, 3)), n_clusters=3)
+    self.assertIsNotNone(bt)
+    assert bt is not None
+    for a, nbs in enumerate(prism_adj):
+      for b in nbs:
+        self.assertNotEqual(bt[a], bt[b])
+
+    # contract_constraint_matrix preserves off-diagonal sign & zeros diagonal.
+    c_raw = np.array([
+        [0.0, 1.0, -1.0],
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+    ])
+    c_sup = constraint.contract_constraint_matrix(
+        c_raw, np.array([0, 0, 1]), 2, [{1}, {0}])
+    np.testing.assert_equal(np.array([[0.0, -1.0], [-1.0, 0.0]]), c_sup)
+    c_id = constraint.contract_constraint_matrix(
+        c_raw, np.array([0, 1, 2]), 3, [set(), set(), set()])
+    np.testing.assert_equal(c_raw, c_id)
+
 
 if __name__ == "__main__":
   unittest.main()

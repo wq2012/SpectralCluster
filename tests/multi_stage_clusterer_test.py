@@ -428,6 +428,27 @@ class TestMultiStageClusterer(unittest.TestCase):
     max_w = float(np.max(ms._cache_weights[:ms._cache_len]))
     self.assertLess(max_w, 20.0)
 
+    # weights=None branch on n > n_clusters.
+    unweighted_labels = multi_stage_clusterer.weighted_ward_compress(
+        x[:25], None, 10)
+    self.assertEqual(10, len(np.unique(unweighted_labels)))
+
+    # Cache setter, empty sequence, invalid sequence shape, and buffer growth.
+    ms.cache = None
+    self.assertIsNone(ms.cache)
+    ms.cache = np.ones((4, 12))
+    self.assertIsNotNone(ms.cache)
+    assert ms.cache is not None
+    self.assertEqual((4, 12), ms.cache.shape)
+    self.assertEqual(
+        (0,), ms.streaming_predict_sequence(np.zeros((0, 12))).shape)
+    with self.assertRaises(ValueError):
+      ms.streaming_predict_sequence(np.zeros((12,)))
+    ms.reset()
+    for _ in range(ms.U2 + 2):
+      ms._append_cache(np.ones(4))
+    self.assertEqual(ms.U2 + 2, ms._cache_len)
+
 
 if __name__ == "__main__":
   unittest.main()
