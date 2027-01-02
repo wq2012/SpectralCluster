@@ -142,7 +142,7 @@ class CustomKMeans:
       # Update centroids
       for each_centroid_idx in range(n_centroids):
         each_centroid_samples = np.where(labels == each_centroid_idx)[0]
-        if each_centroid_samples.any():
+        if each_centroid_samples.size > 0:
           self.centroids[each_centroid_idx] = np.mean(
               embeddings[each_centroid_samples], axis=0)
     return labels

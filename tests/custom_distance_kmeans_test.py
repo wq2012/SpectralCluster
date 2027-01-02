@@ -86,6 +86,46 @@ class TestCustomDistanceKmeans(unittest.TestCase):
     expected = np.array([0, 0, 1, 1, 0, 1])
     np.testing.assert_equal(expected, labels)
 
+  def test_singleton_first_sample_updates_centroid(self):
+    matrix = np.array([[0.0], [10.0], [11.0]])
+    clusterer = custom_distance_kmeans.CustomKMeans(
+        n_clusters=2, centroids=np.array([[2.0], [10.0]]),
+        custom_dist="euclidean", max_iter=30)
+
+    labels = clusterer.predict(matrix)
+
+    np.testing.assert_equal(labels, [0, 1, 1])
+    np.testing.assert_equal(clusterer.centroids, [[0.0], [10.5]])
+
+  def test_fixed_centroids_are_sample_order_invariant(self):
+    matrix = np.array([[0.0], [4.5], [11.5]])
+    initial = np.array([[2.0], [5.0]])
+    results = []
+    for order in (np.arange(3), np.array([1, 0, 2])):
+      clusterer = custom_distance_kmeans.CustomKMeans(
+          n_clusters=2, centroids=initial.copy(),
+          custom_dist="euclidean", max_iter=30)
+      labels = clusterer.predict(matrix[order])
+      restored = np.empty(3, dtype=int)
+      restored[order] = labels
+      results.append(restored)
+
+    np.testing.assert_equal(results[0], [0, 1, 1])
+    np.testing.assert_equal(results[1], results[0])
+
+  def test_non_euclidean_singleton_preserves_empty_centroid(self):
+    matrix = np.array([[1.0, 0.0], [0.0, 1.0], [0.0, 2.0]])
+    initial = np.array([[1.0, 1.0], [0.0, 1.0], [-1.0, -1.0]])
+    clusterer = custom_distance_kmeans.CustomKMeans(
+        n_clusters=3, centroids=initial.copy(),
+        custom_dist="cosine", max_iter=30)
+
+    labels = clusterer.predict(matrix)
+
+    np.testing.assert_equal(labels, [0, 1, 1])
+    np.testing.assert_equal(clusterer.centroids,
+                            [[1.0, 0.0], [0.0, 1.5], [-1.0, -1.0]])
+
   def test_custom_kmeans_init_centroids_and_errors(self):
     np.random.seed(0)
     matrix = np.array([
