@@ -351,6 +351,83 @@ class TestMultiStageClusterer(unittest.TestCase):
     with self.assertRaises(ValueError):
       ms.streaming_predict_sequence(embs, speaker_turn_scores=[0.0])
 
+  def test_weighted_ward_compress_parity_and_streaming_balance(self):
+    rng = np.random.default_rng(7)
+    x = rng.normal(size=(40, 8))
+    w = rng.integers(1, 15, size=40).astype(np.float64)
+
+    # Naive reference Lance-Williams Ward with full argmin scan.
+    unit = x / np.maximum(np.linalg.norm(x, axis=1, keepdims=True), utils.EPS)
+    sq_d = np.maximum(2.0 * (1.0 - np.clip(unit @ unit.T, -1.0, 1.0)), 0.0)
+    ww = w.copy()
+    cost = (ww[:, None] * ww[None, :]) / (ww[:, None] + ww[None, :]) * sq_d
+    np.fill_diagonal(cost, np.inf)
+    active = np.ones(40, dtype=bool)
+    members = [[i] for i in range(40)]
+    for _ in range(20):
+      a, b = divmod(int(np.argmin(cost)), 40)
+      if a > b:
+        a, b = b, a
+      wa, wb = ww[a], ww[b]
+      wab = wa + wb
+      d_ab = sq_d[a, b]
+      nsd = np.maximum(
+          ((wa + ww) * sq_d[a] + (wb + ww) * sq_d[b] - ww * d_ab) / (wab + ww),
+          0.0)
+      sq_d[a] = sq_d[:, a] = nsd
+      sq_d[a, a] = 0.0
+      ww[a] = wab
+      members[a].extend(members[b])
+      members[b] = []
+      active[b] = False
+      nc = (wab * ww) / (wab + ww) * nsd
+      nc[~active] = np.inf
+      nc[a] = np.inf
+      cost[a] = cost[:, a] = nc
+      cost[b, :] = cost[:, b] = np.inf
+    ref_labels = np.empty(40, dtype=int)
+    cid = 0
+    for i in range(40):
+      if active[i]:
+        for idx in members[i]:
+          ref_labels[idx] = cid
+        cid += 1
+
+    fast_labels = multi_stage_clusterer.weighted_ward_compress(x, w, 20)
+    np.testing.assert_equal(
+        utils.enforce_ordered_labels(ref_labels),
+        utils.enforce_ordered_labels(fast_labels))
+
+    # Edge cases: n <= n_clusters, weights=None, invalid args.
+    np.testing.assert_equal(
+        np.arange(10),
+        multi_stage_clusterer.weighted_ward_compress(x[:10], None, 20))
+    with self.assertRaises(ValueError):
+      multi_stage_clusterer.weighted_ward_compress(x, w, 0)
+    with self.assertRaises(ValueError):
+      multi_stage_clusterer.weighted_ward_compress(x, w[:5], 10)
+    with self.assertRaises(TypeError):
+      multi_stage_clusterer.MultiStageClusterer(
+          main_clusterer=configs.SpectralClusterer.from_preset("diarization"),
+          pre_clusterer_type="ward")  # pytype: disable=wrong-arg-types
+
+    # Repeated dynamic compression with outliers preserves balanced weights
+    # and recovers exact 4 speakers.
+    centers = np.eye(4, 12)
+    clean = np.vstack([c + 0.06 * rng.normal(size=(30, 12)) for c in centers])
+    outliers = rng.normal(size=(12, 12))
+    stream = np.vstack([clean, outliers])
+    ms = multi_stage_clusterer.MultiStageClusterer.from_preset(
+        "diarization", L=16, U1=40, U2=60)
+    labels = ms.streaming_predict_sequence(stream)
+    clean_labels = utils.enforce_ordered_labels(labels[:120])
+    expected = np.repeat(np.arange(4), 30)
+    np.testing.assert_equal(expected, clean_labels)
+    # No single centroid should swallow an entire speaker under WeightedWard.
+    assert ms._cache_weights is not None
+    max_w = float(np.max(ms._cache_weights[:ms._cache_len]))
+    self.assertLess(max_w, 20.0)
+
 
 if __name__ == "__main__":
   unittest.main()

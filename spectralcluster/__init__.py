@@ -40,6 +40,8 @@ LaplacianType = laplacian.LaplacianType
 
 Deflicker = multi_stage_clusterer.Deflicker
 MultiStageClusterer = multi_stage_clusterer.MultiStageClusterer
+PreClustererType = multi_stage_clusterer.PreClustererType
+weighted_ward_compress = multi_stage_clusterer.weighted_ward_compress
 
 NaiveClusterer = naive_clusterer.NaiveClusterer
 
@@ -76,6 +78,7 @@ __all__ = [
     "MultiStageClusterer",
     "NME2019_REFINEMENT_SEQUENCE",
     "NaiveClusterer",
+    "PreClustererType",
     "RefinementName",
     "RefinementOptions",
     "SingleClusterCondition",
@@ -98,4 +101,5 @@ __all__ = [
     "run_discretize",
     "spectral_clusterer",
     "utils",
+    "weighted_ward_compress",
 ]
