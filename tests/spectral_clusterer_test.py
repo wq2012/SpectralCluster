@@ -1017,6 +1017,102 @@ class TestSpectralClusterer(unittest.TestCase):
     self.assertEqual(5, cl.n_clusters_)
     np.testing.assert_equal(np.repeat(np.arange(5), 30), y_multi)
 
+  def test_hard_constraints_realistic_scale_and_auto_enable_warning(self):
+    import warnings
+    rng = np.random.default_rng(42)
+    centers = np.eye(3, 8)
+    x = np.vstack([c + 0.08 * rng.normal(size=(20, 8)) for c in centers])
+    x /= np.linalg.norm(x, axis=1, keepdims=True)
+
+    # 1. Single strong Must-Link across tight clusters + single strong CL
+    # inside a tight cluster + transitive ML chain (0-20-40) + 3-CL clique.
+    z = np.zeros((60, 60))
+    z[0, 20] = z[20, 0] = 1.0
+    z[20, 40] = z[40, 20] = 1.0
+    for a, b in [(1, 2), (2, 3), (1, 3)]:
+      z[a, b] = z[b, a] = -1.0
+
+    # Passing constraint_matrix with constraint_options=None must warn
+    # (non-blocking) AND auto-enable HardConstrained enforcement.
+    cl_auto = spectral_clusterer.SpectralClusterer.from_preset(
+        "diarization", min_clusters=3, max_clusters=3)
+    with warnings.catch_warnings(record=True) as caught:
+      warnings.simplefilter("always")
+      y_auto = cl_auto.predict(x, constraint_matrix=z)
+    self.assertTrue(any(issubclass(w.category, UserWarning) for w in caught))
+    self.assertEqual(y_auto[0], y_auto[20])
+    self.assertEqual(y_auto[20], y_auto[40])
+    self.assertEqual(3, len({y_auto[1], y_auto[2], y_auto[3]}))
+
+    # 2. Explicit HardConstrained preset (no warning) + AutoTune compatibility.
+    cl_hard = spectral_clusterer.SpectralClusterer.from_preset(
+        "diarization_hard_constrained", min_clusters=3, max_clusters=3)
+    with warnings.catch_warnings(record=True) as caught_hard:
+      warnings.simplefilter("always")
+      y_hard = cl_hard.predict(x, constraint_matrix=z)
+    self.assertFalse(
+        any(issubclass(w.category, UserWarning) for w in caught_hard))
+    self.assertEqual(y_hard[0], y_hard[20])
+    self.assertEqual(y_hard[20], y_hard[40])
+    self.assertEqual(3, len({y_hard[1], y_hard[2], y_hard[3]}))
+
+    # Also works with AutoTune + RowWiseThreshold refinement!
+    cl_at = spectral_clusterer.SpectralClusterer.from_preset(
+        "turntodiarize",
+        min_clusters=3,
+        max_clusters=3,
+        constraint_options=constraint.ConstraintOptions(
+            constraint_name=ConstraintName.NormalizedConstraintPropagation,
+            apply_before_refinement=True,
+            constraint_propagation_alpha=0.4,
+            enforce_hard_constraints=True))
+    y_at = cl_at.predict(x, constraint_matrix=z)
+    self.assertEqual(y_at[0], y_at[20])
+    self.assertEqual(y_at[20], y_at[40])
+    self.assertEqual(3, len({y_at[1], y_at[2], y_at[3]}))
+
+    # 3. Precomputed affinity path (predict_with_affinity) enforces ML & CL.
+    aff = utils.compute_affinity_matrix(x)
+    y_aff = cl_hard.predict_with_affinity(aff, constraint_matrix=z)
+    self.assertEqual(y_aff[0], y_aff[20])
+    self.assertEqual(y_aff[20], y_aff[40])
+    self.assertEqual(3, len({y_aff[1], y_aff[2], y_aff[3]}))
+
+    # 4. Single-speaker tight cluster with min_clusters=1 MUST NOT collapse
+    # when a hard Cannot-Link is present.
+    x1 = centers[0] + 0.02 * rng.normal(size=(30, 8))
+    x1 /= np.linalg.norm(x1, axis=1, keepdims=True)
+    z1 = np.zeros((30, 30))
+    z1[0, 1] = z1[1, 0] = -1.0
+    cl_1 = spectral_clusterer.SpectralClusterer.from_preset(
+        "diarization_hard_constrained")
+    y1 = cl_1.predict(x1, constraint_matrix=z1)
+    self.assertNotEqual(y1[0], y1[1])
+    self.assertGreaterEqual(cl_1.n_clusters_, 2)
+
+    # 5. Infeasible 4-clique Cannot-Link with max_clusters=3 raises ValueError.
+    z_infeas = np.zeros((60, 60))
+    for a in range(4):
+      for b in range(a + 1, 4):
+        z_infeas[a, b] = z_infeas[b, a] = -1.0
+    with self.assertRaises(ValueError):
+      cl_hard.predict(x, constraint_matrix=z_infeas)
+
+    # 6. Auto-K bumps K above eigengap estimate when CL clique requires it.
+    cl_bump = spectral_clusterer.SpectralClusterer.from_preset(
+        "diarization_hard_constrained", min_clusters=1, max_clusters=6)
+    y_bump = cl_bump.predict(x, constraint_matrix=z_infeas)
+    self.assertGreaterEqual(cl_bump.n_clusters_, 4)
+    self.assertEqual(
+        4, len({y_bump[0], y_bump[1], y_bump[2], y_bump[3]}))
+
+    # 7. All samples Must-Linked -> single cluster.
+    z_all_ml = np.zeros((10, 10))
+    for i in range(9):
+      z_all_ml[i, i + 1] = z_all_ml[i + 1, i] = 1.0
+    y_all = cl_bump.predict(x[:10], constraint_matrix=z_all_ml)
+    np.testing.assert_equal(np.zeros(10, dtype=int), y_all)
+
 
 if __name__ == "__main__":
   unittest.main()

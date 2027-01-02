@@ -219,5 +219,74 @@ class TestConstraintMatrix(unittest.TestCase):
       constraint.ConstraintMatrix([0, -0.5, 1.0])
 
 
+class TestHardConstraintsAndSparseIntegration(unittest.TestCase):
+  """Tests for hard constraint extraction, contraction, and CL solver."""
+
+  def test_sparse_affinity_integration(self):
+    from scipy import sparse
+    w = sparse.csr_matrix(np.array([
+        [0.0, 0.2, 0.0],
+        [0.2, 0.0, 0.2],
+        [0.0, 0.2, 0.0],
+    ]))
+    c = np.array([
+        [0.0, -1.0, 1.0],
+        [-1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+    ])
+    for itype in (IntegrationType.Smooth, IntegrationType.Max,
+                  IntegrationType.Average):
+      adj = constraint.AffinityIntegration(itype).adjust_affinity(w, c)
+      self.assertTrue(sparse.issparse(adj))
+      self.assertAlmostEqual(0.0, float(adj[0, 1]), places=6)
+      self.assertGreater(float(adj[0, 2]), 0.0)
+
+  def test_extract_hard_constraints_transitivity_and_contradiction(self):
+    # Transitive ML chain: 0-1-2, plus CL(0, 3) and CL(3, 4).
+    c = np.zeros((5, 5))
+    c[0, 1] = c[1, 0] = 1.0
+    c[1, 2] = c[2, 1] = 1.0
+    c[0, 3] = c[3, 0] = -1.0
+    c[3, 4] = c[4, 3] = -1.0
+    n_comp, comp, cl_adj = constraint.extract_hard_constraints(c)
+    self.assertEqual(3, n_comp)
+    self.assertEqual(comp[0], comp[1])
+    self.assertEqual(comp[1], comp[2])
+    self.assertIn(int(comp[3]), cl_adj[int(comp[0])])
+    self.assertIn(int(comp[4]), cl_adj[int(comp[3])])
+
+    # Contradictory transitive ML(0,1)+ML(1,2) with CL(0,2) raises ValueError.
+    c_bad = c.copy()
+    c_bad[0, 2] = c_bad[2, 0] = -1.0
+    with self.assertRaises(ValueError):
+      constraint.extract_hard_constraints(c_bad)
+
+    with self.assertRaises(ValueError):
+      constraint.ConstraintOptions(
+          constraint_name=constraint.ConstraintName.HardConstrained,
+          apply_before_refinement=True,
+          hard_constraint_threshold=0.0)
+
+  def test_assign_with_cannot_link_odd_cycle_and_infeasible(self):
+    # 5-cycle CL graph is 3-colorable (requires K=3, infeasible for K=2).
+    rng = np.random.default_rng(11)
+    u = rng.normal(size=(8, 3))
+    cl_adj = [set() for _ in range(8)]
+    for i in range(5):
+      j = (i + 1) % 5
+      cl_adj[i].add(j)
+      cl_adj[j].add(i)
+    # Infeasible for K=2 (odd cycle chromatic number is 3).
+    self.assertIsNone(
+        constraint.assign_with_cannot_link(u[:, :2], cl_adj, n_clusters=2))
+    # Feasible for K=3.
+    labels = constraint.assign_with_cannot_link(u, cl_adj, n_clusters=3)
+    self.assertIsNotNone(labels)
+    assert labels is not None
+    for a, nbs in enumerate(cl_adj):
+      for b in nbs:
+        self.assertNotEqual(labels[a], labels[b])
+
+
 if __name__ == "__main__":
   unittest.main()
