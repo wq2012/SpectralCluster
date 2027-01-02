@@ -52,6 +52,22 @@ class TestMatchLabels(unittest.TestCase):
     np.testing.assert_equal(expected, multi_stage_clusterer.match_labels(
         current, previous))
 
+  def test_repeated_pairs_with_unused_column(self):
+    # Both current speakers overlap with both previous speakers. The pair
+    # counts, not just the presence of each pair, determine the assignment.
+    current = np.array([5, 8, 5, 8, 5, 8, 5, 8, 5])
+    previous = np.array([0, 0, 2, 2, 2, 0, 2, 0])
+    expected = np.array([2, 0, 2, 0, 2, 0, 2, 0, 2])
+    np.testing.assert_array_equal(
+        multi_stage_clusterer.match_labels(current, previous), expected)
+
+  def test_negative_previous_labels_do_not_vote(self):
+    current = np.array([4, 4, 4, 4, 4, 9, 9, 9, 9, 9, 4])
+    previous = np.array([-1, -1, -1, -1, 0, 1, 1, 1, 0, 0])
+    expected = np.array([0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0])
+    np.testing.assert_array_equal(
+        multi_stage_clusterer.match_labels(current, previous), expected)
+
   def test_long(self):
     current = np.array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5])
     previous = np.array([0, 0, 3, 3, 1, 1, 4, 4, 5, 5, 2])
