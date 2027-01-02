@@ -13,6 +13,7 @@ from . import naive_clusterer
 from . import refinement
 from . import spectral_clusterer
 from . import utils
+from . import vbx
 
 __version__ = "1.0.0"
 
@@ -54,6 +55,9 @@ SpectralClusterer = spectral_clusterer.SpectralClusterer
 
 EigenGapType = utils.EigenGapType
 
+VbxOptions = vbx.VbxOptions
+vbx_refine = vbx.vbx_refine
+
 ICASSP2018_REFINEMENT_SEQUENCE = configs.ICASSP2018_REFINEMENT_SEQUENCE
 TURNTODIARIZE_REFINEMENT_SEQUENCE = configs.TURNTODIARIZE_REFINEMENT_SEQUENCE
 NME2019_REFINEMENT_SEQUENCE = configs.NME2019_REFINEMENT_SEQUENCE
@@ -86,6 +90,7 @@ __all__ = [
     "SymmetrizeType",
     "TURNTODIARIZE_REFINEMENT_SEQUENCE",
     "ThresholdType",
+    "VbxOptions",
     "affinity",
     "autotune",
     "configs",
@@ -101,5 +106,7 @@ __all__ = [
     "run_discretize",
     "spectral_clusterer",
     "utils",
+    "vbx",
+    "vbx_refine",
     "weighted_ward_compress",
 ]
