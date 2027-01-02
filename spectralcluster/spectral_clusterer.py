@@ -13,6 +13,7 @@ from spectralcluster import fallback_clusterer
 from spectralcluster import laplacian
 from spectralcluster import refinement
 from spectralcluster import utils
+from spectralcluster import vbx
 import typing
 
 
@@ -50,7 +51,8 @@ class SpectralClusterer:
           custom_distance_kmeans.run_kmeans),
       random_state: int = 0,
       alignment_cost_tol: float = 0.05,
-      eigengap_reg: float = 0.02):
+      eigengap_reg: float = 0.02,
+      vbx_options: typing.Optional[vbx.VbxOptions] = None):
     """Constructor of the clusterer.
 
     Args:
@@ -95,6 +97,9 @@ class SpectralClusterer:
         2004)
       eigengap_reg: additive regularization floor when
         ``eigengap_type == EigenGapType.RegularizedRatio``
+      vbx_options: optional ``VbxOptions`` enabling pure-NumPy Variational
+        Bayes HMM speaker refinement (temporal smoothing and automatic speaker
+        pruning, particularly effective for reverberant far-field audio)
     """
     if min_clusters is not None and min_clusters < 1:
       raise ValueError("min_clusters must be >= 1")
@@ -128,6 +133,8 @@ class SpectralClusterer:
     self.random_state = random_state
     self.alignment_cost_tol = alignment_cost_tol
     self.eigengap_reg = eigengap_reg
+    self.vbx_options = vbx_options
+    self.proba_: typing.Optional[np.ndarray] = None
 
   @classmethod
   def from_preset(cls, preset: str = "diarization", **overrides):
@@ -137,6 +144,9 @@ class SpectralClusterer:
       - ``"diarization"``: Sparse von Mises-Fisher (exponential cosine) k-NN +
         GraphCut Laplacian + RegularizedRatio Auto-K + ClusterQR discretization
         for offline speaker diarization (default).
+      - ``"diarization_farfield"``: Local-scaling sparse cosine SelfTuning +
+        pure-NumPy Variational Bayes HMM (VBx) refinement for reverberant
+        far-field audio (e.g., AMI SDM).
       - ``"diarization_constrained"``: Soft-constrained diarization via sparse
         smooth affinity integration (robust to noisy neural turn detectors).
       - ``"diarization_hard_constrained"``: Hard-constrained diarization with
@@ -781,6 +791,43 @@ class SpectralClusterer:
           "Cannot satisfy hard Cannot-Link constraints with "
           "max_clusters={}.".format(self.max_clusters))
 
+    if (self.vbx_options is not None and
+        embeddings is not None and
+        num_embeddings >= 3):
+      is_fixed_k = (
+          self.min_clusters is not None and
+          self.max_clusters is not None and
+          self.min_clusters == self.max_clusters)
+      if is_fixed_k or self.vbx_options.init_overcluster == 0:
+        k_vbx_init = n_clusters
+      else:
+        k_cap = min(upper_k, eigenvectors.shape[1])
+        k_target = min(
+            self.vbx_options.init_overcluster,
+            max(2, num_embeddings // 15))
+        k_vbx_init = max(n_clusters, min(k_cap, k_target))
+        k_vbx_init = max(1, min(k_vbx_init, k_cap))
+      vbx_spec = eigenvectors[:, :k_vbx_init]
+      if self.row_wise_renorm:
+        rows_norm = np.linalg.norm(vbx_spec, axis=1, ord=2)
+        vbx_spec = vbx_spec / np.reshape(
+            np.maximum(rows_norm, utils.EPS), (num_embeddings, 1))
+      init_labels = self._run_post_eigen(vbx_spec, k_vbx_init)
+      min_k_vbx = (
+          int(self.min_clusters)
+          if (is_fixed_k and self.min_clusters is not None)
+          else max(1, eff_min_clusters or 1))
+      labels, proba = vbx.vbx_refine_with_proba(
+          embeddings,
+          init_labels,
+          options=self.vbx_options,
+          sample_weight=sample_weight,
+          min_clusters=min_k_vbx)
+      self.labels_ = labels
+      self.n_clusters_ = int(np.unique(labels).size)
+      self.proba_ = proba
+      return labels
+
     # Get spectral embeddings.
     spectral_embeddings = eigenvectors[:, :n_clusters]
 
@@ -793,6 +840,7 @@ class SpectralClusterer:
     labels = self._run_post_eigen(spectral_embeddings, n_clusters)
     self.labels_ = labels
     self.n_clusters_ = int(n_clusters)
+    self.proba_ = None
     return labels
 
   def predict_with_affinity(

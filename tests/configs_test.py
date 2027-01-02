@@ -77,7 +77,9 @@ class PresetsAndNewConfigsTest(unittest.TestCase):
     x, y = self._make_clustered_embeddings(n_per=40, k=3)
     for preset in (
         "diarization",
+        "diarization_farfield",
         "diarization_constrained",
+        "diarization_hard_constrained",
         "general",
         "icassp2018",
         "turntodiarize",

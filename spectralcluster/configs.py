@@ -12,6 +12,7 @@ from spectralcluster import multi_stage_clusterer
 from spectralcluster import refinement
 from spectralcluster import spectral_clusterer
 from spectralcluster import utils
+from spectralcluster import vbx
 
 AutoTune = autotune.AutoTune
 AutoTuneProxy = autotune.AutoTuneProxy
@@ -30,6 +31,7 @@ ThresholdType = refinement.ThresholdType
 SymmetrizeType = refinement.SymmetrizeType
 LaplacianType = laplacian.LaplacianType
 SpectralClusterer = spectral_clusterer.SpectralClusterer
+VbxOptions = vbx.VbxOptions
 
 # Configurations that are closest to the ICASSP2018 paper
 # "Speaker Diarization with LSTM".
@@ -174,6 +176,36 @@ diarization_clusterer = SpectralClusterer(
     post_eigen_cluster_function=discretize.run_cluster_qr,
     custom_dist="cosine")
 
+# Far-field / reverberant speaker diarization configuration (e.g. AMI SDM):
+# Local-scaling sparse cosine SelfTuning affinity + GraphCut + ClusterQR +
+# pure-NumPy Variational Bayes HMM (VBx) temporal refinement.
+farfield_affinity_function = functools.partial(
+    affinity.compute_self_tuning_affinity,
+    n_neighbors=20,
+    local_scale_k=7,
+    metric="cosine",
+    sparse_output=True)
+
+farfield_vbx_options = VbxOptions(
+    fa=0.35,
+    fb=12.0,
+    p_loop=0.90,
+    snr=1.5,
+    init_overcluster=8)
+
+farfield_clusterer = SpectralClusterer(
+    min_clusters=1,
+    max_clusters=15,
+    fallback_options=diarization_fallback_options,
+    laplacian_type=LaplacianType.GraphCut,
+    eigengap_type=EigenGapType.RegularizedRatio,
+    eigengap_reg=0.05,
+    row_wise_renorm=True,
+    affinity_function=farfield_affinity_function,
+    post_eigen_cluster_function=discretize.run_cluster_qr,
+    custom_dist="cosine",
+    vbx_options=farfield_vbx_options)
+
 # General-purpose Auto-K embedding / manifold clustering configuration:
 # Zelnik-Manor & Perona (2004) sparse self-tuning local scaling + GraphCut +
 # alignment-cost Auto-K + Damle-Minden-Ying (2019) pivoted-QR discretization.
@@ -244,6 +276,19 @@ def make_clusterer(preset: str = "diarization", **overrides) -> (
         affinity_function=diarization_affinity_function,
         post_eigen_cluster_function=discretize.run_cluster_qr,
         custom_dist="cosine")
+  elif key == "diarization_farfield":
+    kwargs = dict(
+        min_clusters=1,
+        max_clusters=15,
+        fallback_options=copy.copy(diarization_fallback_options),
+        laplacian_type=LaplacianType.GraphCut,
+        eigengap_type=EigenGapType.RegularizedRatio,
+        eigengap_reg=0.05,
+        row_wise_renorm=True,
+        affinity_function=farfield_affinity_function,
+        post_eigen_cluster_function=discretize.run_cluster_qr,
+        custom_dist="cosine",
+        vbx_options=copy.copy(farfield_vbx_options))
   elif key == "general":
     kwargs = dict(
         min_clusters=2,
@@ -285,8 +330,9 @@ def make_clusterer(preset: str = "diarization", **overrides) -> (
   else:
     raise ValueError(
         "Unknown preset '{}'. Choose from: 'diarization', "
-        "'diarization_constrained', 'diarization_hard_constrained', "
-        "'general', 'icassp2018', 'turntodiarize', 'nme2019'.".format(preset))
+        "'diarization_farfield', 'diarization_constrained', "
+        "'diarization_hard_constrained', 'general', 'icassp2018', "
+        "'turntodiarize', 'nme2019'.".format(preset))
   kwargs.update(overrides)
   return SpectralClusterer(**kwargs)
 
